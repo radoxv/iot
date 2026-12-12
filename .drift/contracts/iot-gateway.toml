@@ -1,0 +1,110 @@
+drift = "0.3"
+id = "iot-gateway"
+intent = "Verify iot.gateway: bounded ingress payload budgets, flow.Channel backpressure including drop_oldest eviction ownership, capability-authorized wire.Endpoint Routes, IdentityPolicy gating, gateway-stamped identity/trust/destination metadata, and ProtocolAdapterRef quality non-upgrade enforcement."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.gateway"
+writes = []
+reads = []
+indirect = ["iot.v"]
+
+[bind]
+code = ["gateway/*.v"]
+
+[cases.authorized-route-stamps-identity-and-delivers]
+at = ["unit"]
+writes = []
+when.operation = "gateway_route_and_receive"
+then.ok = true
+then.error_code = ""
+then.status = "routed"
+then.text_output = "tenant-acme|pump-01|authenticated_credential|mqtts://broker.acme.test:8883/v1"
+then.int_output = 1
+then.bool_output = false
+
+[cases.unlisted-route-denied-atomically]
+at = ["unit"]
+writes = []
+when.operation = "gateway_unlisted_route"
+then.ok = false
+then.error_code = "140604"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.discovery-hint-rejected-under-authenticated-only]
+at = ["unit"]
+writes = []
+when.operation = "gateway_discovery_hint_denied"
+then.ok = false
+then.error_code = "140605"
+then.category = "conflict"
+
+[cases.adapter-quality-upgrade-or-flag-strip-forbidden]
+at = ["unit"]
+writes = []
+when.operation = "gateway_quality_upgrade_rejected"
+then.ok = false
+then.error_code = "140607"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.adapter-conservative-degradation-allowed]
+at = ["unit"]
+writes = []
+when.operation = "gateway_quality_degrade_allowed"
+then.ok = true
+then.error_code = ""
+then.status = "uncertain"
+
+[cases.backpressure-error-when-full]
+at = ["unit"]
+writes = []
+when.operation = "gateway_backpressure_error_full"
+then.ok = false
+then.error_code = "140606"
+then.category = "limit_exceeded"
+then.int_output = 1
+
+[cases.backpressure-drop-newest-reports-dropped]
+at = ["unit"]
+writes = []
+when.operation = "gateway_backpressure_drop_newest"
+then.ok = true
+then.error_code = ""
+then.status = "dropped_backpressure"
+then.int_output = 1
+
+[cases.backpressure-drop-oldest-evicts-cleanly]
+at = ["unit"]
+writes = []
+when.operation = "gateway_backpressure_drop_oldest"
+then.ok = true
+then.error_code = ""
+then.status = "routed_evicted_oldest"
+then.int_output = 1
+
+[cases.oversized-payload-rejected-before-adapter]
+at = ["unit"]
+writes = []
+when.operation = "gateway_oversized_payload"
+then.ok = false
+then.error_code = "140608"
+then.category = "limit_exceeded"
+then.int_output = 0
+
+[cases.route-destination-invalid-uri-rejected]
+at = ["unit"]
+writes = []
+when.operation = "gateway_invalid_route_uri"
+then.ok = false
+then.error_code = "140601"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:9f17a22e0be6"
+assurance_ref = "dr2a:aa2315632809"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

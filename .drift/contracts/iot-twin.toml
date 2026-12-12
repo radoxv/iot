@@ -1,0 +1,114 @@
+drift = "0.3"
+id = "iot-twin"
+intent = "Verify iot.twin: strict separation of DesiredState intent and ReportedState observations, causal DesiredUpdate replication converging identically under reversed delivery orders, ConflictPolicy inspection and resolution, freshness-aware TwinDiff distinguishing blocking vs informational extras, and zero implicit physical side effects."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.twin"
+writes = []
+reads = []
+indirect = ["iot.v"]
+
+[bind]
+code = ["twin/*.v"]
+
+[cases.desired-and-reported-planes-remain-orthogonal]
+at = ["unit"]
+writes = []
+when.operation = "twin_planes_orthogonal"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.bool_output = false
+
+[cases.diff-converges-when-desired-matches-fresh-reported]
+at = ["unit"]
+writes = []
+when.operation = "twin_diff_converged"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.bool_output = true
+
+[cases.reported-extra-informational-does-not-block-convergence]
+at = ["unit"]
+writes = []
+when.operation = "twin_diff_reported_extra"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.diff-flags-stale-reported-value]
+at = ["unit"]
+writes = []
+when.operation = "twin_diff_reported_stale"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.status = "reported_stale"
+then.bool_output = false
+
+[cases.absent-reported-distinct-from-zero]
+at = ["unit"]
+writes = []
+when.operation = "twin_reported_absent"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.status = "reported_unknown"
+
+[cases.set-desired-cas-conflict-atomic]
+at = ["unit"]
+writes = []
+when.operation = "twin_desired_cas_conflict"
+then.ok = false
+then.error_code = "140305"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.concurrent-remote-rejected-under-reject-policy]
+at = ["unit"]
+writes = []
+when.operation = "twin_concurrent_reject"
+then.ok = false
+then.error_code = "140305"
+then.category = "conflict"
+
+[cases.concurrent-remote-recorded-and-resolved]
+at = ["unit"]
+writes = []
+when.operation = "twin_concurrent_record_and_resolve"
+then.ok = true
+then.error_code = ""
+then.status = "concurrent"
+then.int_output = 0
+then.int_secondary = 99
+
+[cases.export-and-merge-converges-under-reversed-order]
+at = ["unit"]
+writes = []
+when.operation = "twin_reversed_merge_convergence"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.nan-and-stale-observation-rejected]
+at = ["unit"]
+writes = []
+when.operation = "twin_nan_and_stale_rejected"
+then.ok = false
+then.error_code = "140303"
+then.category = "invalid_input"
+then.int_output = 140308
+
+[approval]
+behavior_ref = "dr2b:b120a5e8e0a1"
+assurance_ref = "dr2a:7975f76854c8"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

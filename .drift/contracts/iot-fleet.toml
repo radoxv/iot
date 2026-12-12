@@ -1,0 +1,113 @@
+drift = "0.3"
+id = "iot-fleet"
+intent = "Verify iot.fleet: reuse of iot.registry.DeviceGroup, construction-bound CapabilityRegistry and ChangePolicyRef receiving exact group_revision and membership_digest, dry-run planning, cross-rollout shared monotonic window rate limiting, integer ppm failure circuit-breaker, verifiable audit chain, and FleetHealthReport aggregation."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.fleet"
+writes = []
+reads = []
+indirect = ["iot.v", "registry/*.v", "firmware/*.v", "health/*.v"]
+
+[bind]
+code = ["fleet/*.v"]
+
+[cases.approved-rollout-completes-with-digest-and-audit-chain]
+at = ["unit"]
+writes = []
+when.operation = "fleet_approved_rollout"
+then.ok = true
+then.error_code = ""
+then.status = "completed"
+then.int_output = 3
+then.int_secondary = 0
+then.bool_output = true
+
+[cases.denied-change-policy-blocks-all-executions]
+at = ["unit"]
+writes = []
+when.operation = "fleet_change_policy_denied"
+then.ok = false
+then.error_code = "140506"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.dry-run-plans-without-calling-executor]
+at = ["unit"]
+writes = []
+when.operation = "fleet_dry_run_only"
+then.ok = true
+then.error_code = ""
+then.status = "dry_run_completed"
+then.int_output = 0
+then.int_secondary = 3
+
+[cases.failure-rate-ppm-circuit-breaker-halts-wave]
+at = ["unit"]
+writes = []
+when.operation = "fleet_failure_circuit_breaker"
+then.ok = true
+then.error_code = ""
+then.status = "halted_failure_rate"
+then.int_output = 2
+then.int_secondary = 2
+
+[cases.cross-rollout-shared-rate-limit-skips-excess]
+at = ["unit"]
+writes = []
+when.operation = "fleet_cross_rollout_rate_limit"
+then.ok = true
+then.error_code = ""
+then.status = "halted_rate_limit"
+then.int_output = 1
+then.int_secondary = 1
+
+[cases.cross-tenant-group-rejected]
+at = ["unit"]
+writes = []
+when.operation = "fleet_cross_tenant_group"
+then.ok = false
+then.error_code = "140505"
+then.category = "conflict"
+
+[cases.revoked-capability-rejected]
+at = ["unit"]
+writes = []
+when.operation = "fleet_unauthorized"
+then.ok = false
+then.error_code = "140504"
+then.category = "conflict"
+
+[cases.health-report-partitions-stale-and-unknown]
+at = ["unit"]
+writes = []
+when.operation = "fleet_health_partition"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = false
+
+[cases.canceled-context-aborts-rollout-cleanly]
+at = ["unit"]
+writes = []
+when.operation = "fleet_canceled_context"
+then.ok = false
+then.error_code = "140510"
+then.category = "canceled"
+
+[cases.invalid-ppm-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "fleet_invalid_ppm_policy"
+then.ok = false
+then.error_code = "140501"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:3857ca37c217"
+assurance_ref = "dr2a:24c27e8b2816"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

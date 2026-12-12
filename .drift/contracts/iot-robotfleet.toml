@@ -1,0 +1,110 @@
+drift = "0.3"
+id = "iot-robotfleet"
+intent = "Verify iot.robotfleet (robotics.fleet): registry-backed RobotRef identity, FleetView attribution and FleetHealthReport projection, ServiceStatus freshness/fault classification, construction-bound SafetyAuthorityRef single-use clearance enforcement using trusted clock, and zero physical safety or motion actuation authority."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "robotics.fleet"
+writes = []
+reads = []
+indirect = ["iot.v", "registry/*.v", "fleet/*.v", "health/*.v"]
+
+[bind]
+code = ["robotfleet/*.v"]
+
+[cases.register-fleet-view-and-health-projection-available]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_view_available"
+then.ok = true
+then.error_code = ""
+then.status = "available"
+then.text_output = "amr-01"
+then.int_output = 1
+then.bool_output = false
+
+[cases.stale-robot-snapshot-degrades-service-status]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_view_stale"
+then.ok = true
+then.error_code = ""
+then.status = "stale"
+then.int_output = 1
+
+[cases.estop-robot-reports-fault-and-degrades-service]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_estop_degrades"
+then.ok = true
+then.error_code = ""
+then.status = "degraded"
+then.int_output = 1
+
+[cases.unauthenticated-device-rejected-by-robot-ref]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_unauthenticated_robot"
+then.ok = false
+then.error_code = "140004"
+then.category = "conflict"
+
+[cases.unregistered-robot-rejected-by-register]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_unregistered_rejected"
+then.ok = false
+then.error_code = "141007"
+then.category = "not_found"
+
+[cases.task-handoff-succeeds-once-and-rejects-replay]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_handoff_single_use"
+then.ok = false
+then.error_code = "141006"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.task-handoff-rejected-when-safety-authority-denies]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_handoff_safety_denied"
+then.ok = false
+then.error_code = "141006"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.task-handoff-rejected-for-wrong-task-or-expired-clock]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_handoff_wrong_task_or_expired"
+then.ok = false
+then.error_code = "141006"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.cross-tenant-actor-rejected]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_cross_tenant_denied"
+then.ok = false
+then.error_code = "141005"
+then.category = "conflict"
+
+[cases.honest-actuation-boundary-and-invalid-battery]
+at = ["unit"]
+writes = []
+when.operation = "robotfleet_invalid_battery_and_boundary"
+then.ok = false
+then.error_code = "141003"
+then.category = "invalid_input"
+then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:baf6d0c98246"
+assurance_ref = "dr2a:a009ed92162d"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

@@ -1,0 +1,116 @@
+drift = "0.3"
+id = "iot-device"
+intent = "Verify iot (iot.device): non-forgeable DeviceId derived strictly from verified security.identity.Identity or security.attestation.AttestationResult, rejection of unverified discovery hints, canonical formatting atomicity, tenant isolation, versioned DeviceProfile capabilities, same-domain DeviceStatus freshness, and monotonic Device updates."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.device"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["iot.v"]
+
+[cases.authenticated-device-id-from-verified-identity]
+at = ["unit"]
+writes = []
+when.operation = "device_id_from_verified_identity"
+when.text_arg = "tenant-acme"
+when.text_secondary = "pump-01"
+then.ok = true
+then.error_code = ""
+then.status = "authenticated_credential"
+then.text_output = "tenant-acme/pump-01"
+then.bool_output = true
+
+[cases.attested-hardware-id-requires-trusted-attestation]
+at = ["unit"]
+writes = []
+when.operation = "device_id_from_trusted_attestation"
+then.ok = true
+then.error_code = ""
+then.status = "attested_hardware"
+then.bool_output = true
+
+[cases.discovery-hint-rejected-by-new-device]
+at = ["unit"]
+writes = []
+when.operation = "device_discovery_hint_rejected"
+then.ok = false
+then.error_code = "140004"
+then.category = "conflict"
+then.bool_output = false
+
+[cases.device-id-rejects-traversal-and-wildcards]
+at = ["unit"]
+writes = []
+when.operation = "device_id_invalid_key"
+when.text_arg = "../evil#*"
+then.ok = false
+then.error_code = "140003"
+then.category = "invalid_input"
+
+[cases.canonical-format-too-small-dst-atomic]
+at = ["unit"]
+writes = []
+when.operation = "device_id_format_too_small"
+when.int_limit = 4
+then.ok = false
+then.error_code = "140009"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.tenant-mismatch-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "device_require_tenant_mismatch"
+when.text_arg = "tenant-other"
+then.ok = false
+then.error_code = "140005"
+then.category = "conflict"
+
+[cases.profile-versioned-capabilities-lookup]
+at = ["unit"]
+writes = []
+when.operation = "device_profile_capability_check"
+when.int_input = 2
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.status-freshness-transitions-to-stale-and-unknown]
+at = ["unit"]
+writes = []
+when.operation = "device_status_stale_transition"
+when.int_input = 31
+then.ok = true
+then.error_code = ""
+then.status = "stale:unknown"
+then.bool_output = false
+
+[cases.status-cross-clock-domain-rejected]
+at = ["unit"]
+writes = []
+when.operation = "device_status_cross_domain"
+then.ok = false
+then.error_code = "140007"
+then.category = "invalid_input"
+
+[cases.device-update-rejects-stale-revision-atomically]
+at = ["unit"]
+writes = []
+when.operation = "device_non_monotonic_update"
+then.ok = false
+then.error_code = "140010"
+then.category = "conflict"
+then.int_output = 2
+
+[approval]
+behavior_ref = "dr2b:f17beabf324f"
+assurance_ref = "dr2a:e8ce9a977580"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

@@ -1,0 +1,60 @@
+# Changelog
+
+All notable changes to `radoxv/iot` are documented in this file.
+
+## [Unreleased]
+
+- Designed Phase-05 repository structure, documentation, public V interfaces,
+  and 11 DRIFT behavioural contracts (110 cases) covering all 11 V6 `iot`
+  surfaces (`140000..141099`) for dual GC / `-gc none` support:
+  - Root module `iot` (`iot.device`, `140000..140099`): non-forgeable
+    authenticated `DeviceId` derived exclusively from `security.identity.Identity`
+    or `security.attestation.AttestationResult` (distinct from `new_discovery_hint`),
+    `DeviceProfile` with `updates.SemVer`-composed `FirmwareVersion`,
+    same-domain `DeviceStatus`, and `Device`.
+  - Submodule `iot.registry` (`iot.registry`, `140100..140199`): tenant-isolated
+    `Registry` bound at construction to `security.capabilities.CapabilityRegistry`
+    with canonical `/iot/registry/<tenant_id>` scopes, monotonic per-key
+    revisions across delete/reinsert, referentially checked `DeviceGroup`,
+    bounded pagination, and optional `storage.journal.Journal` persistence.
+  - Submodule `iot.provision` (`iot.provision`, `140200..140299`): enrollment
+    lifecycle (`Enrollment`, `ProvisionResult`) with `TrustProviderRef`
+    verified bootstrap, idempotency replay/conflict detection, redacted
+    `CredentialRef` and `EnrollmentRequest`, constant-time `verify_credential`,
+    rotation/revocation, and inspectable hash-chained `security.AuditLog`.
+  - Submodule `iot.twin` (`iot.twin`, `140300..140399`): digital twin strictly
+    separating `DesiredState` intent from `ReportedState` observations
+    (`observations.provenance.Source`), causal `DesiredUpdate` replication via
+    `syncdata.clock.VectorClock` + `state.Revision`, inspectable/resolvable
+    `TwinConflict`s, and convergence-distinguishing `TwinDiff`.
+  - Submodule `iot.firmware` (`iot.firmware`, `140400..140499`): cryptographically
+    target-bound `FirmwareRef`, A/B `PartitionInfo`, `UpdateStatus`, and durable
+    two-phase `stage_for_trial` -> `confirm_boot` / `recover` `FirmwareManager`
+    backed by `security.updates.Updater` and `BootloaderProviderRef`.
+  - Submodule `iot.fleet` (`iot.fleet`, `140500..140599`): tenant-scoped
+    `Fleet` reusing `iot.registry.DeviceGroup`, construction-bound
+    `ChangePolicyRef` (approving group revision + membership digest), shared
+    cross-rollout monotonic window rate limiting, integer ppm circuit-breaker,
+    inspectable `security.AuditLog`, and `FleetHealthReport`.
+  - Submodule `iot.gateway` (`iot.gateway`, `140600..140699`): bounded edge
+    `Gateway` backed by `flow.Channel` backpressure (including `.drop_oldest`
+    eviction ownership), capability-authorized `wire.Endpoint` `Route`s,
+    gateway-stamped identity/trust metadata, and quality non-upgrade normalization.
+  - Submodule `iot.offline` (`iot.offline`, `140700..140799`): crash-recoverable
+    `storage.journal.Journal`-backed `Spool` preserving `SampleTime` and
+    `Quality`, explicit `OverflowPolicy`, bounded dedup, CRC32C-verified
+    `Checkpoint`, attempt-generation-guarded `DeliveryState`, and inspectable
+    dead-letter queue.
+  - Submodule `iot.health` (`iot.health`, `140800..140899`): privacy-aware
+    `HealthMonitor`, `Health`, `Diagnostic`, and `MaintenanceEvent` reusing
+    `observations.quality.Quality`, redacting text via `observe.RedactorRef`,
+    supporting `remove_device` reclamation, and issuing zero automatic commands.
+  - Submodule `iot.management` (`iot.management`, `140900..140999`):
+    LwM2M-aligned `ObjectRef`, fail-closed `CredentialPolicy`, least-privilege
+    `/iot/management/<tenant_id>/<object_id>` scopes, construction-bound
+    registry/provisioner gates, freshness-checked `Report`, and device-verified
+    reported-only twin sync.
+  - Submodule `iot.robotfleet` (`robotics.fleet`, `141000..141099`):
+    Open-RMF-style `RobotRef`, `FleetView` with `FleetHealthReport` projection,
+    `ServiceStatus`, and construction-bound external `SafetyAuthorityRef`
+    single-use clearance gating on a trusted clock.

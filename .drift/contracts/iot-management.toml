@@ -1,0 +1,113 @@
+drift = "0.3"
+id = "iot-management"
+intent = "Verify iot.management: canonical LwM2M ObjectRef parsing and atomic formatting, fail-closed CredentialPolicy, construction-bound registry/provisioner/capability gates using least-privilege object scopes, freshness-checked Report status, device-verified reported-only Twin sync, and delegated LwM2M stack boundary."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.management"
+writes = []
+reads = []
+indirect = ["iot.v", "registry/*.v", "provision/*.v", "twin/*.v"]
+
+[bind]
+code = ["management/*.v"]
+
+[cases.object-ref-parse-and-format-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_object_ref_roundtrip"
+when.text_arg = "/3303/0/5700"
+then.ok = true
+then.error_code = ""
+then.text_output = "/3303/0/5700"
+then.bool_output = false
+
+[cases.object-ref-rejects-leading-zero-and-zero-schema]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_object_ref_invalid"
+when.text_arg = "/03/0/1"
+then.ok = false
+then.error_code = "140904"
+then.category = "invalid_input"
+
+[cases.object-ref-format-too-small-dst-atomic]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_object_ref_dst_small"
+when.int_limit = 3
+then.ok = false
+then.error_code = "140914"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.least-privilege-object-token-reads-fresh-report]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_authorized_read"
+then.ok = true
+then.error_code = ""
+then.status = "ok"
+then.int_output = 4
+
+[cases.unregistered-device-blocked-before-provider]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_unregistered_device"
+then.ok = false
+then.error_code = "140907"
+then.category = "not_found"
+then.int_output = 0
+
+[cases.revoked-credential-blocked-before-provider]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_revoked_credential"
+then.ok = false
+then.error_code = "140908"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.missing-object-capability-blocked]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_capability_denied"
+then.ok = false
+then.error_code = "140905"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.stale-provider-report-classified-stale]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_stale_report"
+then.ok = true
+then.error_code = ""
+then.status = "stale"
+
+[cases.sync-report-to-twin-updates-reported-value-only]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_sync_reported_only"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 1
+then.text_output = "42|lwm2m-gateway"
+
+[cases.sync-wrong-device-and-unset-credential-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "mgmt_wrong_device_and_unset_policy"
+then.ok = false
+then.error_code = "140915"
+then.category = "conflict"
+then.int_output = 140901
+
+[approval]
+behavior_ref = "dr2b:95890096470b"
+assurance_ref = "dr2a:618acc07436d"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

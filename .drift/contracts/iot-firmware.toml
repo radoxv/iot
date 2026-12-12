@@ -1,0 +1,112 @@
+drift = "0.3"
+id = "iot-firmware"
+intent = "Verify iot.firmware: cryptographic target_board signature binding rejecting valid releases for wrong boards, durable two-phase stage_for_trial -> confirm_boot / recover A/B lifecycle, anti-rollback security_epoch enforcement, single-use signed RollbackTicket, and honest secure-boot/flash boundaries."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.firmware"
+writes = []
+reads = []
+indirect = ["iot.v"]
+
+[bind]
+code = ["firmware/*.v"]
+
+[cases.stage-for-trial-then-confirm-advances-epoch]
+at = ["unit"]
+writes = []
+when.operation = "firmware_trial_then_confirm"
+then.ok = true
+then.error_code = ""
+then.status = "confirmed"
+then.int_output = 1
+then.int_secondary = 2
+then.bool_output = false
+
+[cases.valid-release-sig-wrong-board-target-rejected-before-flash]
+at = ["unit"]
+writes = []
+when.operation = "firmware_wrong_board_valid_release_sig"
+then.ok = false
+then.error_code = "140404"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.failed-trial-boot-recovers-without-rollback-ticket]
+at = ["unit"]
+writes = []
+when.operation = "firmware_failed_trial_recover"
+then.ok = true
+then.error_code = ""
+then.status = "rolled_back"
+then.text_output = "slot_a:1.0.0:1"
+then.bool_output = true
+
+[cases.anti-rollback-rejects-lower-security-epoch]
+at = ["unit"]
+writes = []
+when.operation = "firmware_anti_rollback"
+then.ok = false
+then.error_code = "140405"
+then.category = "conflict"
+
+[cases.bad-signature-rejected-before-staging]
+at = ["unit"]
+writes = []
+when.operation = "firmware_bad_signature"
+then.ok = false
+then.error_code = "140406"
+then.category = "conflict"
+then.int_output = 0
+
+[cases.corrupted-artifact-digest-rejected]
+at = ["unit"]
+writes = []
+when.operation = "firmware_digest_mismatch"
+then.ok = false
+then.error_code = "140407"
+then.category = "corrupt"
+
+[cases.expired-release-rejected]
+at = ["unit"]
+writes = []
+when.operation = "firmware_expired_release"
+then.ok = false
+then.error_code = "140408"
+then.category = "conflict"
+
+[cases.authorized-rollback-ticket-succeeds-once-and-blocks-replay]
+at = ["unit"]
+writes = []
+when.operation = "firmware_signed_rollback_and_replay"
+then.ok = false
+then.error_code = "140405"
+then.category = "conflict"
+then.int_output = 1
+then.text_output = "slot_a:1.0.0"
+
+[cases.fw-pkg-field-mismatch-rejected-before-staging]
+at = ["unit"]
+writes = []
+when.operation = "firmware_fw_pkg_mismatch"
+then.ok = false
+then.error_code = "140403"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.zero-config-and-honest-secure-boot-boundary]
+at = ["unit"]
+writes = []
+when.operation = "firmware_zero_config_boundary"
+then.ok = false
+then.error_code = "140401"
+then.category = "invalid_input"
+then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:2b270b584d70"
+assurance_ref = "dr2a:f11ce8614873"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

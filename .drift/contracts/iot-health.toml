@@ -1,0 +1,108 @@
+drift = "0.3"
+id = "iot-health"
+intent = "Verify iot.health: reuse of observations.quality.Quality and iot.DeviceStatus, explicit .stale and .unknown classification, mandatory observe.RedactorRef privacy sanitization verified on retained output text, bounded identifier and capacity limits with remove_device reclamation, and zero automatic remediation commands."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.health"
+writes = []
+reads = []
+indirect = ["iot.v"]
+
+[bind]
+code = ["health/*.v"]
+
+[cases.nominal-fresh-status-evaluates-healthy]
+at = ["unit"]
+writes = []
+when.operation = "health_nominal_healthy"
+then.ok = true
+then.error_code = ""
+then.status = "healthy"
+then.bool_output = false
+
+[cases.expired-status-evaluates-stale-never-healthy]
+at = ["unit"]
+writes = []
+when.operation = "health_expired_stale"
+then.ok = true
+then.error_code = ""
+then.status = "stale"
+
+[cases.unknown-or-absent-status-evaluates-unknown]
+at = ["unit"]
+writes = []
+when.operation = "health_absent_unknown"
+then.ok = true
+then.error_code = ""
+then.status = "unknown"
+
+[cases.critical-diagnostic-escalates-to-faulty]
+at = ["unit"]
+writes = []
+when.operation = "health_critical_faulty"
+then.ok = true
+then.error_code = ""
+then.status = "faulty"
+then.int_output = 1
+
+[cases.diagnostic-sensitive-detail-is-redacted-in-report]
+at = ["unit"]
+writes = []
+when.operation = "health_diagnostic_redaction"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.maintenance-event-redacts-retained-note-and-provenance]
+at = ["unit"]
+writes = []
+when.operation = "health_maintenance_redaction"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+then.text_output = "tech-01|field-ops"
+then.int_output = 1
+
+[cases.history-overflow-reject-new-fails-atomically]
+at = ["unit"]
+writes = []
+when.operation = "health_overflow_reject_new"
+then.ok = false
+then.error_code = "140806"
+then.category = "limit_exceeded"
+then.int_output = 2
+
+[cases.remove-device-reclaims-bounded-capacity]
+at = ["unit"]
+writes = []
+when.operation = "health_remove_device_reclaims"
+then.ok = true
+then.error_code = ""
+then.status = "healthy"
+
+[cases.cross-tenant-device-rejected]
+at = ["unit"]
+writes = []
+when.operation = "health_cross_tenant_denied"
+then.ok = false
+then.error_code = "140805"
+then.category = "conflict"
+
+[cases.missing-redactor-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "health_missing_redactor"
+then.ok = false
+then.error_code = "140801"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:7af66e08b07c"
+assurance_ref = "dr2a:dd5d1b7697c6"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

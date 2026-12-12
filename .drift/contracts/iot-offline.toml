@@ -1,0 +1,116 @@
+drift = "0.3"
+id = "iot-offline"
+intent = "Verify iot.offline: storage.journal-backed Spool quota and explicit OverflowPolicy, bounded deduplication, CRC32C-verified atomic Checkpoint progression, attempt-generation-guarded DeliveryState ack vs retry vs inspectable dead_letter, SampleTime/Quality preservation, and file-backed crash recovery of inflight entries."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.offline"
+writes = []
+reads = []
+indirect = ["iot.v"]
+
+[bind]
+code = ["offline/*.v"]
+
+[cases.enqueue-pending-and-ack-advances-verified-checkpoint]
+at = ["unit"]
+writes = []
+when.operation = "offline_enqueue_ack_checkpoint"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.dedup-key-returns-existing-seq-without-duplicate]
+at = ["unit"]
+writes = []
+when.operation = "offline_deduplicate_enqueue"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.overflow-reject-new-fails-atomically]
+at = ["unit"]
+writes = []
+when.operation = "offline_overflow_reject_new"
+then.ok = false
+then.error_code = "140705"
+then.category = "limit_exceeded"
+then.int_output = 2
+
+[cases.overflow-drop-oldest-evicts-and-counts-loss]
+at = ["unit"]
+writes = []
+when.operation = "offline_overflow_drop_oldest"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.retry-distinct-from-ack-and-inspectable-dead-letter]
+at = ["unit"]
+writes = []
+when.operation = "offline_retry_to_dead_letter"
+then.ok = true
+then.error_code = ""
+then.status = "dead_letter"
+then.int_output = 0
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.stale-attempt-id-rejected-for-ack-and-retry]
+at = ["unit"]
+writes = []
+when.operation = "offline_stale_attempt_rejected"
+then.ok = false
+then.error_code = "140713"
+then.category = "conflict"
+
+[cases.out-of-order-ack-holds-contiguous-checkpoint]
+at = ["unit"]
+writes = []
+when.operation = "offline_out_of_order_ack"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 2
+
+[cases.file-backed-reopen-recovers-inflight-payload-and-dedup]
+at = ["unit"]
+writes = []
+when.operation = "offline_file_crash_recovery"
+then.ok = true
+then.error_code = ""
+then.status = "retry_scheduled"
+then.text_output = "telemetry-payload-2"
+then.int_output = 1
+then.bool_output = true
+
+[cases.unauthenticated-device-rejected]
+at = ["unit"]
+writes = []
+when.operation = "offline_unauthenticated_rejected"
+then.ok = false
+then.error_code = "140703"
+then.category = "invalid_input"
+
+[cases.zero-config-and-undersized-dedup-rejected]
+at = ["unit"]
+writes = []
+when.operation = "offline_zero_config"
+then.ok = false
+then.error_code = "140701"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:6ea5446582bc"
+assurance_ref = "dr2a:864c0891c963"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z

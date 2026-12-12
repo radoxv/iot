@@ -1,0 +1,112 @@
+drift = "0.3"
+id = "iot-registry"
+intent = "Verify iot.registry: tenant isolation, construction-bound CapabilityRegistry authorization rejecting foreign-store and revoked tokens, monotonic per-key revisions across delete/reinsert, optimistic CAS, DeviceGroup referential integrity, exact ordered bounded pagination, and file-backed journal crash recovery."
+
+[use]
+profile = "iot-api@1"
+
+[scope]
+surface = "iot.registry"
+writes = []
+reads = []
+indirect = ["iot.v"]
+
+[bind]
+code = ["registry/*.v"]
+
+[cases.insert-and-get-assigns-revision-one]
+at = ["unit"]
+writes = []
+when.operation = "registry_insert_get"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.bool_output = false
+
+[cases.cross-tenant-actor-denied-even-with-broad-token]
+at = ["unit"]
+writes = []
+when.operation = "registry_cross_tenant_denied"
+then.ok = false
+then.error_code = "140107"
+then.category = "conflict"
+
+[cases.foreign-capability-registry-and-revoked-token-denied]
+at = ["unit"]
+writes = []
+when.operation = "registry_foreign_or_revoked_capability"
+then.ok = false
+then.error_code = "140106"
+then.category = "conflict"
+
+[cases.replace-cas-conflict-leaves-state-unchanged]
+at = ["unit"]
+writes = []
+when.operation = "registry_replace_cas_conflict"
+then.ok = false
+then.error_code = "140105"
+then.category = "conflict"
+then.int_output = 2
+
+[cases.delete-and-reinsert-advances-monotonic-revision]
+at = ["unit"]
+writes = []
+when.operation = "registry_delete_reinsert_monotonic"
+then.ok = false
+then.error_code = "140105"
+then.category = "conflict"
+then.int_output = 2
+
+[cases.query-bounded-ordered-cursor-pagination]
+at = ["unit"]
+writes = []
+when.operation = "registry_query_pagination"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.text_output = "dev-a,dev-b|dev-c"
+then.bool_output = true
+
+[cases.group-membership-validates-existence]
+at = ["unit"]
+writes = []
+when.operation = "registry_group_missing_member"
+then.ok = false
+then.error_code = "140104"
+then.category = "not_found"
+
+[cases.remove-referenced-group-member-rejected]
+at = ["unit"]
+writes = []
+when.operation = "registry_remove_referenced_member"
+then.ok = false
+then.error_code = "140105"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.group-set-increments-revision]
+at = ["unit"]
+writes = []
+when.operation = "registry_group_revision_advance"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+
+[cases.journal-backed-reopen-recovers-inventory-and-generations]
+at = ["unit"]
+writes = []
+when.operation = "registry_journal_recovery"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.text_output = "dev-a,dev-b"
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:9e2832fa1643"
+assurance_ref = "dr2a:ac3236a56263"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T21:59:53Z
