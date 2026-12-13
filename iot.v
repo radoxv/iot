@@ -17,7 +17,7 @@ import security.updates
 import time
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.2'
+pub const version = '0.1.3'
 
 // persisted_monotonic_domain_mask reserves the top two bits (62..63) of
 // external_device clock IDs when rehydrating process-local monotonic SampleTime

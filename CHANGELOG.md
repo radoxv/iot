@@ -4,6 +4,22 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+## 0.1.3
+
+- **`iot.registry` `-gc none` memory-safety fix:** borrow the existing
+  `DeviceRecord` in place (`&st.records[key]`) inside `Registry.update_status`
+  instead of copying by value before cloning fields, eliminating a 464-byte/call
+  V 0.5.3 `memdup` leak under `-gc none` ASan/LSan.
+- **`iot.firmware` mutex teardown parity:** call `st.mtx.destroy()` before
+  freeing `FirmwareManagerState` in `FirmwareManager.destroy()`, matching the
+  lifecycle contract of all other mutex-synchronized modules.
+- **Concurrent ThreadSanitizer suite & CI gate:** add deterministic multi-thread
+  `spawn` tests across all 9 `sync.Mutex` modules (`firmware`, `fleet`,
+  `gateway`, `health`, `management`, `offline`, `provision`, `registry`,
+  `robotfleet`), add the fail-closed `make tsan` target in `Makefile`, enable
+  `run_tsan: true` in `.github/workflows/ci.yml`, and align the `wire`
+  dependency pin to `radoxv/wire@v0.1.1:wire`.
+
 ## 0.1.2
 
 - **`iot` & `iot.offline` persisted `SampleTime` v2 high-bit separation:** encode

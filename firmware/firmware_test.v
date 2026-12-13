@@ -10,6 +10,7 @@ import os
 import security.identity
 import security.primitives
 import security.updates
+import sync
 import time
 
 fn fw_test_verify(self voidptr, pub_key []u8, message []u8, signature []u8) !bool {
@@ -967,4 +968,578 @@ fn test_firmware_rollback_activate_failure_preserves_ticket_and_reentrant_status
 	assert st_rb.outcome == .rolled_back
 	assert st_rb.active_slot == .slot_a
 	assert st_rb.rollback_count == 1
+}
+
+struct FwTsanGate {
+mut:
+	mtx          sync.Mutex
+	ready        int
+	go           bool
+	stop         bool
+	progress     int
+	closed_seen  int
+	primary_done bool
+	failed       bool
+}
+
+fn (mut g FwTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FwTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FwTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g FwTsanGate) progress_count() int {
+	g.mtx.lock()
+	p := g.progress
+	g.mtx.unlock()
+	return p
+}
+
+fn (mut g FwTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FwTsanGate) mark_closed_seen() {
+	g.mtx.lock()
+	g.closed_seen++
+	g.mtx.unlock()
+}
+
+fn (mut g FwTsanGate) wait_closed_seen(timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.closed_seen > 0 {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FwTsanGate) mark_primary_done() {
+	g.mtx.lock()
+	g.primary_done = true
+	g.mtx.unlock()
+}
+
+fn (mut g FwTsanGate) is_primary_done() bool {
+	g.mtx.lock()
+	d := g.primary_done
+	g.mtx.unlock()
+	return d
+}
+
+fn (mut g FwTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g FwTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g FwTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct SyncBootloader {
+mut:
+	mtx           sync.Mutex
+	slot_a        PartitionInfo
+	slot_b        PartitionInfo
+	pause_stage   bool
+	in_stage      bool
+	release_stage bool
+	stage_calls   int
+	activate_cnt  int
+	confirm_cnt   int
+}
+
+fn (mut b SyncBootloader) is_in_stage() bool {
+	b.mtx.lock()
+	v := b.in_stage
+	b.mtx.unlock()
+	return v
+}
+
+fn (mut b SyncBootloader) release() {
+	b.mtx.lock()
+	b.release_stage = true
+	b.mtx.unlock()
+}
+
+fn sync_fw_boot_stage(self voidptr, mut _ctx bctx.Context, slot PartitionSlot, fw &FirmwareRef, _artifact []u8) ! {
+	mut b := unsafe { &SyncBootloader(self) }
+	b.mtx.lock()
+	b.stage_calls++
+	should_pause := b.pause_stage && b.stage_calls == 1
+	if should_pause {
+		b.in_stage = true
+	}
+	b.mtx.unlock()
+	if should_pause {
+		for {
+			b.mtx.lock()
+			rel := b.release_stage
+			b.mtx.unlock()
+			if rel {
+				break
+			}
+			time.sleep(1 * time.millisecond)
+		}
+	}
+	info := PartitionInfo{
+		slot:           slot
+		state:          .staged
+		version:        fw.version()
+		security_epoch: fw.security_epoch()
+		digest:         fw.digest()
+		boot_attempts:  0
+	}
+	b.mtx.lock()
+	if slot == .slot_a {
+		b.slot_a = info
+	} else {
+		b.slot_b = info
+	}
+	b.mtx.unlock()
+}
+
+fn sync_fw_boot_activate(self voidptr, mut _ctx bctx.Context, slot PartitionSlot) ! {
+	mut b := unsafe { &SyncBootloader(self) }
+	b.mtx.lock()
+	b.activate_cnt++
+	if slot == .slot_a {
+		b.slot_a = PartitionInfo{
+			...b.slot_a
+			state:         .pending_trial
+			boot_attempts: b.slot_a.boot_attempts + 1
+		}
+	} else {
+		b.slot_b = PartitionInfo{
+			...b.slot_b
+			state:         .pending_trial
+			boot_attempts: b.slot_b.boot_attempts + 1
+		}
+	}
+	b.mtx.unlock()
+}
+
+fn sync_fw_boot_confirm(self voidptr, slot PartitionSlot) ! {
+	mut b := unsafe { &SyncBootloader(self) }
+	b.mtx.lock()
+	b.confirm_cnt++
+	if slot == .slot_a {
+		b.slot_a = PartitionInfo{
+			...b.slot_a
+			state: .active_confirmed
+		}
+		if b.slot_b.state == .active_confirmed || b.slot_b.state == .pending_trial {
+			b.slot_b = PartitionInfo{
+				...b.slot_b
+				state: .inactive
+			}
+		}
+	} else {
+		b.slot_b = PartitionInfo{
+			...b.slot_b
+			state: .active_confirmed
+		}
+		if b.slot_a.state == .active_confirmed || b.slot_a.state == .pending_trial {
+			b.slot_a = PartitionInfo{
+				...b.slot_a
+				state: .inactive
+			}
+		}
+	}
+	b.mtx.unlock()
+}
+
+fn sync_fw_boot_read(self voidptr) !(PartitionInfo, PartitionInfo) {
+	mut b := unsafe { &SyncBootloader(self) }
+	b.mtx.lock()
+	sa := b.slot_a
+	sb := b.slot_b
+	b.mtx.unlock()
+	return sa, sb
+}
+
+fn make_sync_boot_ref(b &SyncBootloader) BootloaderProviderRef {
+	return BootloaderProviderRef{
+		self:               voidptr(b)
+		name:               'sync-ab-boot'
+		stage_fn:           sync_fw_boot_stage
+		activate_fn:        sync_fw_boot_activate
+		confirm_fn:         sync_fw_boot_confirm
+		read_partitions_fn: sync_fw_boot_read
+	}
+}
+
+struct FwStageWorkerArgs {
+mut:
+	gate     &FwTsanGate
+	mgr      &FirmwareManager
+	fw       &FirmwareRef
+	pkg      updates.ReleasePackage
+	artifact []u8
+	err_code int
+	outcome  UpdateOutcome
+}
+
+fn fw_stage_worker(args &FwStageWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+		a.gate.mark_primary_done()
+	}
+	a.gate.mark_ready_and_wait()
+	st := a.mgr.stage_for_trial(mut ctx, a.fw, a.pkg, a.artifact) or {
+		a.err_code = errors.code_of(err)
+		errors.destroy_error(err)
+		a.gate.mark_failed()
+		return
+	}
+	a.outcome = st.outcome
+}
+
+struct FwStatusWorkerArgs {
+mut:
+	gate           &FwTsanGate
+	mgr            &FirmwareManager
+	polls          int
+	saw_closed     bool
+	unexpected_err int
+}
+
+fn fw_status_worker(args &FwStatusWorkerArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		mut iter_ok := false
+		if _ := a.mgr.status() {
+			iter_ok = true
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		if _, _ := a.mgr.partitions() {
+			if iter_ok {
+				a.polls++
+				a.gate.mark_progress()
+			}
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+	}
+}
+
+fn test_concurrent_firmware_lifecycle_and_status_tsan() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut dev_id := iot.DeviceId{}
+	make_fw_test_device_id_into(clk, mut dev_id)!
+	defer {
+		dev_id.destroy()
+	}
+	mut key := make_fw_test_key()
+	defer {
+		unsafe { key.free() }
+	}
+	prov := make_fw_test_provider()!
+	v1 := updates.SemVer{
+		major: 1
+		minor: 0
+		patch: 0
+	}
+	v2 := updates.SemVer{
+		major: 2
+		minor: 0
+		patch: 0
+	}
+	mut art1 := 'fw-tsan-v1'.bytes()
+	mut art2 := 'fw-tsan-v2'.bytes()
+	defer {
+		unsafe {
+			art1.free()
+			art2.free()
+		}
+	}
+	dig1 := inspect.sha256_bytes(art1)
+
+	tdir := os.temp_dir()
+	sep := os.path_separator
+	pid := os.getpid()
+	jpath := '${tdir}${sep}iot_fw_tsan_${pid}.jrnl'
+	unsafe { tdir.free() }
+	if os.exists(jpath) {
+		os.rm(jpath)!
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath.free() }
+	}
+
+	mut boot := &SyncBootloader{
+		slot_a:      PartitionInfo{
+			slot:           .slot_a
+			state:          .active_confirmed
+			version:        v1
+			security_epoch: 1
+			digest:         dig1
+		}
+		slot_b:      PartitionInfo{
+			slot:  .slot_b
+			state: .inactive
+		}
+		pause_stage: true
+	}
+	boot.mtx.init()
+	defer {
+		boot.mtx.destroy()
+		unsafe { free(boot) }
+	}
+
+	cfg := FirmwareConfig{
+		device_id:    dev_id
+		target_board: 'board-tsan'
+		updater:      updates.UpdaterConfig{
+			updater_id:         'upd-fw-tsan'
+			initial_version:    v1
+			initial_epoch:      1
+			initial_digest:     dig1
+			version_policy:     updates.VersionPolicy{
+				min_security_epoch: 1
+				min_compatible:     v1
+				rollback_mode:      .signed_rollback_ticket
+			}
+			trusted_algorithm:  .ed25519
+			trusted_public_key: key
+			trusted_key_id:     'rel-k1'
+			sig_provider:       prov
+			durability:         .fsync_data
+			checksum:           .crc32c
+			recovery:           .strict_fail
+			max_journal_bytes:  65536
+			clock:              clk
+		}
+	}
+
+	mgr_val := open_file(jpath, cfg, make_sync_boot_ref(boot))!
+	mut mgr := &FirmwareManager{}
+	unsafe {
+		*mgr = mgr_val
+	}
+	defer {
+		mgr.destroy()
+		unsafe { free(mgr) }
+	}
+
+	mut fw2, mut pkg2 := make_signed_release(key, v2, 2, 'board-tsan', art2, 1700003600)!
+	defer {
+		fw2.destroy()
+		unsafe { pkg2.signature.free() }
+	}
+
+	mut gate := &FwTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w_stage := &FwStageWorkerArgs{
+		gate:     gate
+		mgr:      mgr
+		fw:       &fw2
+		pkg:      pkg2
+		artifact: art2
+	}
+	mut w_status := &FwStatusWorkerArgs{
+		gate: gate
+		mgr:  mgr
+	}
+	defer {
+		unsafe {
+			free(w_stage)
+			free(w_status)
+		}
+	}
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+
+	mut stage_joined := false
+	mut status_joined := false
+	t_stage := spawn fw_stage_worker(w_stage)
+	t_status := spawn fw_status_worker(w_status)
+	defer {
+		gate.signal_stop()
+		boot.release()
+		if !stage_joined {
+			t_stage.wait()
+		}
+		if !status_joined {
+			t_status.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(2, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'firmware tsan workers failed to become ready')
+	}
+	sw_stage := time.new_stopwatch()
+	for !boot.is_in_stage() && !gate.is_primary_done() && sw_stage.elapsed() < 5 * time.second {
+		time.sleep(1 * time.millisecond)
+	}
+	if !boot.is_in_stage() {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'stage worker exited or timed out before entering stage_fn')
+	}
+
+	// Ensure observer completes a fresh status/partitions poll while stage_fn is paused.
+	prog_before_pause := gate.progress_count()
+	if !gate.wait_progress(prog_before_pause + 1, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'status observer made no progress during paused stage_fn')
+	}
+
+	// While stage_for_trial is paused outside st.mtx with in_progress == true:
+	// status/partitions succeed and concurrent mutating operations fail closed.
+	_ = mgr.status()!
+	_, _ = mgr.partitions()!
+	mut stage_dup_code := 0
+	if _ := mgr.stage_for_trial(mut ctx, &fw2, pkg2, art2) {
+		return errors.new_literal(err_invalid_input, .conflict, 'concurrent stage_for_trial unexpectedly succeeded')
+	} else {
+		stage_dup_code = errors.code_of(err)
+		errors.destroy_error(err)
+	}
+	mut recover_dup_code := 0
+	if _ := mgr.recover() {
+		return errors.new_literal(err_invalid_input, .conflict, 'concurrent recover unexpectedly succeeded')
+	} else {
+		recover_dup_code = errors.code_of(err)
+		errors.destroy_error(err)
+	}
+
+	boot.release()
+	t_stage.wait()
+	stage_joined = true
+
+	st_conf := mgr.confirm_boot(mut ctx, pkg2, art2)!
+	prog_after_conf := gate.progress_count()
+	if !gate.wait_progress(prog_after_conf + 1, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'status observer made no progress after confirm_boot')
+	}
+
+	mgr.close()!
+	closed_ack := gate.wait_closed_seen(5 * time.second)
+	gate.signal_stop()
+	t_status.wait()
+	status_joined = true
+
+	assert stage_dup_code == err_recovery_required
+	assert recover_dup_code == err_recovery_required
+	assert w_stage.err_code == 0
+	assert w_stage.outcome == .trial_active
+	assert st_conf.outcome == .confirmed
+	assert st_conf.active_slot == .slot_b
+	assert st_conf.highest_epoch == 2
+	assert closed_ack
+	assert w_status.unexpected_err == 0
+	assert w_status.polls > 0
+	assert w_status.saw_closed
+
+	// Reopen file-backed journal to verify durability after concurrent lifecycle.
+	mut mgr2 := open_file(jpath, cfg, make_sync_boot_ref(boot))!
+	defer {
+		mgr2.destroy()
+	}
+	st_re := mgr2.status()!
+	assert st_re.active_version == v2
+	assert st_re.highest_epoch == 2
+	assert st_re.active_slot == .slot_b
 }

@@ -14,6 +14,7 @@ import security.identity
 import security.primitives
 import security.updates
 import storage.journal
+import sync
 import time
 
 fn make_test_identity_into(tenant_id string, device_key string, mut out_ident identity.Identity) ! {
@@ -798,4 +799,527 @@ fn test_journal_128_byte_device_key_full_lifecycle() ! {
 	reg.destroy()
 	cap_reg.destroy()
 	mc.destroy()
+}
+
+struct RegTsanGate {
+mut:
+	mtx         sync.Mutex
+	ready       int
+	go          bool
+	stop        bool
+	progress    int
+	closed_seen int
+	failed      bool
+}
+
+fn (mut g RegTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RegTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RegTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g RegTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || g.stop || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RegTsanGate) mark_closed_seen() {
+	g.mtx.lock()
+	g.closed_seen++
+	g.mtx.unlock()
+}
+
+fn (mut g RegTsanGate) wait_closed_seen(timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.closed_seen > 0 {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RegTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g RegTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g RegTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct RegWriterWorkerArgs {
+mut:
+	gate           &RegTsanGate
+	reg            &Registry
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	devices        []iot.Device
+	cas_id         &iot.DeviceId
+	now            provenance.SampleTime
+	create_group   bool
+	group_members  []string
+	inserted       int
+	cas_updates    int
+	unexpected_err int
+}
+
+fn reg_writer_worker(args &RegWriterWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	a.gate.mark_ready_and_wait()
+	for i := 0; i < a.devices.len; i++ {
+		if i == 2 {
+			if !a.gate.wait_progress(1, 5 * time.second) {
+				a.unexpected_err = -10
+				a.gate.mark_failed()
+				return
+			}
+		}
+		_ = a.reg.insert(&ctx, a.actor, a.tok, &a.devices[i], 'tsan-writer', a.now) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		a.inserted++
+	}
+	if a.create_group {
+		mut grp := a.reg.set_group(&ctx, a.actor, a.tok, 'grp-b', a.group_members, 0) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		grp.destroy()
+	} else {
+		// Exercise concurrent replace() on worker-1's first device.
+		_ = a.reg.replace(&ctx, a.actor, a.tok, &a.devices[0], 1, 'tsan-replace', a.now) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+	}
+	for round := 0; round < 6; round++ {
+		mut rec := a.reg.get(&ctx, a.actor, a.tok, a.cas_id) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		rev := rec.revision()
+		rec.destroy()
+		new_stat := iot.new_device_status(iot.DeviceStatusConfig{
+			connectivity:    .online
+			quality:         quality.valid()
+			observed_at:     a.now
+			max_age:         30 * time.second
+			status_revision: rev + 1
+		}) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		if _ := a.reg.update_status(&ctx, a.actor, a.tok, a.cas_id, new_stat, rev, a.now) {
+			a.cas_updates++
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code != err_conflict {
+				a.unexpected_err = code
+				return
+			}
+		}
+	}
+}
+
+struct RegReaderWorkerArgs {
+mut:
+	gate           &RegTsanGate
+	reg            &Registry
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	cas_id         &iot.DeviceId
+	polls          int
+	saw_closed     bool
+	unexpected_err int
+}
+
+fn reg_reader_worker(args &RegReaderWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		_ = a.reg.len()
+		if _ := a.reg.has_device(&ctx, a.cas_id) {
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		if mut resolved := a.reg.resolve_device_id(&ctx, 'dev-cas') {
+			resolved.destroy()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		if mut page := a.reg.query(&ctx, a.actor, a.tok, QueryOptions{
+			limit: 8
+		}) {
+			page.destroy()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		if mut g := a.reg.get_group(&ctx, a.actor, a.tok, 'grp-b') {
+			g.destroy()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			if code != err_not_found {
+				a.unexpected_err = code
+				a.gate.mark_failed()
+				return
+			}
+		}
+		a.reg.sync() or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		a.polls++
+		a.gate.mark_progress()
+	}
+}
+
+fn test_concurrent_registry_file_journal_crud_and_query_tsan() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	clk := observe.manual_clock_ref(mc)!
+	mut cap_reg := make_cap_registry(clk)!
+	defer {
+		cap_reg.destroy()
+	}
+	tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/iot/registry/tenant-acme'
+		tenant_id:       'tenant-acme'
+		rights:          right_read | right_write
+		expires_at_unix: 1700003600
+	})!
+	mut actor := make_test_principal('tenant-acme', 'reg-op')!
+	defer {
+		actor.destroy()
+	}
+	mut mac_key := []u8{len: 32, cap: 32, init: u8(0x52)}
+	defer {
+		unsafe { mac_key.free() }
+	}
+
+	tdir := os.temp_dir()
+	sep := os.path_separator
+	pid := os.getpid()
+	jpath := '${tdir}${sep}iot_reg_tsan_${pid}.jrnl'
+	unsafe { tdir.free() }
+	if os.exists(jpath) {
+		os.rm(jpath)!
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath.free() }
+	}
+
+	cfg := RegistryConfig{
+		tenant_id:             'tenant-acme'
+		persistence:           .file_journal
+		max_devices:           32
+		max_groups:            8
+		max_members_per_group: 16
+		max_page_size:         8
+		journal:               journal.JournalConfig{
+			durability:       .buffered_write
+			checksum:         .crc32c
+			recovery:         .truncate_corrupt_tail
+			max_record_bytes: 4096
+			max_total_bytes:  262144
+		}
+		storage_mac_key:       mac_key
+	}
+	reg_val := open_file(jpath, cfg, mut cap_reg)!
+	mut reg := &Registry{}
+	unsafe {
+		*reg = reg_val
+	}
+	defer {
+		reg.destroy()
+		unsafe { free(reg) }
+	}
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut cas_dev := iot.Device{}
+	make_test_device_into('tenant-acme', 'dev-cas', 1, 1, t0, mut cas_dev)!
+	defer {
+		cas_dev.destroy()
+	}
+	mut cas_id := cas_dev.id_clone()!
+	defer {
+		cas_id.destroy()
+	}
+	_ = reg.insert(&ctx, actor, tok, &cas_dev, 'seed', t0)!
+
+	a_names := ['dev-a0', 'dev-a1', 'dev-a2', 'dev-a3', 'dev-a4']
+	b_names := ['dev-b0', 'dev-b1', 'dev-b2', 'dev-b3', 'dev-b4']
+	grp_b_members := ['dev-b0', 'dev-b1']
+	defer {
+		unsafe {
+			(&array(&a_names)).free()
+			(&array(&b_names)).free()
+			(&array(&grp_b_members)).free()
+		}
+	}
+
+	mut devs_a := []iot.Device{cap: 5}
+	unsafe { devs_a.flags.set(.noslices) }
+	defer {
+		for mut d in devs_a {
+			d.destroy()
+		}
+		unsafe { devs_a.free() }
+	}
+	for name in a_names {
+		mut d := iot.Device{}
+		make_test_device_into('tenant-acme', name, 1, 1, t0, mut d)!
+		devs_a << d
+	}
+
+	mut devs_b := []iot.Device{cap: 5}
+	unsafe { devs_b.flags.set(.noslices) }
+	defer {
+		for mut d in devs_b {
+			d.destroy()
+		}
+		unsafe { devs_b.free() }
+	}
+	for name in b_names {
+		mut d := iot.Device{}
+		make_test_device_into('tenant-acme', name, 1, 1, t0, mut d)!
+		devs_b << d
+	}
+
+	mut gate := &RegTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w1 := &RegWriterWorkerArgs{
+		gate:         gate
+		reg:          reg
+		actor:        actor
+		tok:          tok
+		devices:      devs_a
+		cas_id:       &cas_id
+		now:          t0
+		create_group: false
+	}
+	mut w2 := &RegWriterWorkerArgs{
+		gate:          gate
+		reg:           reg
+		actor:         actor
+		tok:           tok
+		devices:       devs_b
+		cas_id:        &cas_id
+		now:           t0
+		create_group:  true
+		group_members: grp_b_members
+	}
+	mut wr := &RegReaderWorkerArgs{
+		gate:   gate
+		reg:    reg
+		actor:  actor
+		tok:    tok
+		cas_id: &cas_id
+	}
+	defer {
+		unsafe {
+			free(w1)
+			free(w2)
+			free(wr)
+		}
+	}
+
+	mut w1_joined := false
+	mut w2_joined := false
+	mut wr_joined := false
+	t1 := spawn reg_writer_worker(w1)
+	t2 := spawn reg_writer_worker(w2)
+	tr := spawn reg_reader_worker(wr)
+	defer {
+		gate.signal_stop()
+		if !w1_joined {
+			t1.wait()
+		}
+		if !w2_joined {
+			t2.wait()
+		}
+		if !wr_joined {
+			tr.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(3, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'registry tsan workers failed to become ready')
+	}
+	t1.wait()
+	w1_joined = true
+	t2.wait()
+	w2_joined = true
+	prog_ack := gate.wait_progress(1, 5 * time.second)
+	live_len := reg.len()
+
+	reg.close()!
+	closed_ack := gate.wait_closed_seen(5 * time.second)
+	gate.signal_stop()
+	tr.wait()
+	wr_joined = true
+
+	assert prog_ack
+	assert closed_ack
+	assert w1.unexpected_err == 0
+	assert w1.inserted == 5
+	assert w2.unexpected_err == 0
+	assert w2.inserted == 5
+	assert w1.cas_updates + w2.cas_updates >= 6
+	assert live_len == 11
+	assert wr.unexpected_err == 0
+	assert wr.polls > 0
+	assert wr.saw_closed
+
+	mut reopened := open_file(jpath, cfg, mut cap_reg)!
+	defer {
+		reopened.destroy()
+	}
+	assert reopened.len() == 11
+	mut grp_re := reopened.get_group(&ctx, actor, tok, 'grp-b')!
+	defer {
+		grp_re.destroy()
+	}
+	assert grp_re.len() == 2
+	mut cas_re := reopened.get(&ctx, actor, tok, &cas_id)!
+	defer {
+		cas_re.destroy()
+	}
+	assert cas_re.revision() == u64(1 + w1.cas_updates + w2.cas_updates)
 }

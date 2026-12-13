@@ -1408,7 +1408,7 @@ pub fn (mut r Registry) update_status(ctx &bctx.Context, actor security.Principa
 	if key !in st.records {
 		return errors.new_literal(err_not_found, .not_found, 'device not found')
 	}
-	cur := st.records[key]
+	cur := unsafe { &st.records[key] }
 	if expected_revision == 0 || cur.rev_val != expected_revision {
 		return errors.new_literal(err_conflict, .conflict, 'update_status revision conflict')
 	}

@@ -11,6 +11,7 @@ import os
 import security.identity
 import security.primitives
 import storage.journal
+import sync
 import time
 
 fn make_test_identity_into(tenant_id string, device_key string, mut out_ident identity.Identity) ! {
@@ -1316,4 +1317,400 @@ fn test_sample_time_reopen_repersist_and_crash_max_retries() ! {
 		assert errors.code_of(err) == err_corrupt
 		errors.destroy_error(err)
 	}
+}
+
+struct OfflineTsanGate {
+mut:
+	mtx    sync.Mutex
+	ready  int
+	go     bool
+	stop   bool
+	failed bool
+}
+
+fn (mut g OfflineTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g OfflineTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g OfflineTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g OfflineTsanGate) is_failed() bool {
+	g.mtx.lock()
+	f := g.failed
+	g.mtx.unlock()
+	return f
+}
+
+fn (mut g OfflineTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g OfflineTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct OfflineEnqWorkerArgs {
+mut:
+	gate           &OfflineTsanGate
+	spool          &Spool
+	dev_id         &iot.DeviceId
+	keys           []string
+	obs_at         provenance.SampleTime
+	enqueued       int
+	deduped        int
+	unexpected_err int
+}
+
+fn offline_enq_worker(args &OfflineEnqWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut pay := [u8(`o`), `f`, `f`, `l`]
+	defer {
+		unsafe { pay.free() }
+	}
+	q := quality.valid()
+	a.gate.mark_ready_and_wait()
+	for i := 0; i < a.keys.len; i++ {
+		res := a.spool.enqueue(&ctx, a.dev_id, a.keys[i], pay, a.obs_at, q) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		if res.deduplicated {
+			a.deduped++
+		} else {
+			a.enqueued++
+		}
+	}
+}
+
+struct OfflineDrainWorkerArgs {
+mut:
+	gate           &OfflineTsanGate
+	spool          &Spool
+	acked          int
+	retried        int
+	unexpected_err int
+}
+
+fn offline_drain_worker(args &OfflineDrainWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+		if a.unexpected_err != 0 {
+			a.gate.mark_failed()
+		}
+	}
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		mut batch := a.spool.pending(8) or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				return
+			}
+			a.unexpected_err = code
+			return
+		}
+		n := batch.len()
+		for i := 0; i < n; i++ {
+			mut entry := batch.at(i) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				batch.destroy()
+				return
+			}
+			seq := entry.seq()
+			entry.destroy()
+			ds := a.spool.mark_inflight(&ctx, seq, 1000 + seq) or {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				if code == err_invalid_state || code == err_not_found || code == err_closed {
+					continue
+				}
+				a.unexpected_err = code
+				batch.destroy()
+				return
+			}
+			if ds.attempts == 1 && seq % 2 == 0 {
+				_ = a.spool.record_retry(&ctx, seq, ds.attempt_id, 503, 2000 + seq) or {
+					a.unexpected_err = errors.code_of(err)
+					errors.destroy_error(err)
+					batch.destroy()
+					return
+				}
+				a.retried++
+			} else {
+				_ = a.spool.ack(&ctx, seq, ds.attempt_id) or {
+					a.unexpected_err = errors.code_of(err)
+					errors.destroy_error(err)
+					batch.destroy()
+					return
+				}
+				a.acked++
+			}
+			if _ := a.spool.delivery_state(seq) {
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				if code != err_not_found && code != err_closed {
+					a.unexpected_err = code
+					batch.destroy()
+					return
+				}
+			}
+		}
+		batch.destroy()
+		if _ := a.spool.checkpoint() {
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code != err_closed {
+				a.unexpected_err = code
+				return
+			}
+		}
+		if mut dl := a.spool.dead_letter(4) {
+			dl.destroy()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code != err_closed {
+				a.unexpected_err = code
+				return
+			}
+		}
+		_ = a.spool.stats()
+		if n == 0 {
+			time.sleep(1 * time.millisecond)
+		}
+	}
+}
+
+fn test_concurrent_offline_spool_file_backed_tsan() ! {
+	tdir := os.temp_dir()
+	sep := os.path_separator
+	pid := os.getpid()
+	jpath := '${tdir}${sep}iot_offline_tsan_${pid}.jrnl'
+	unsafe { tdir.free() }
+	if os.exists(jpath) {
+		os.rm(jpath)!
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath.free() }
+	}
+
+	cfg := SpoolConfig{
+		tenant_id:         'tenant-a'
+		max_entries:       64
+		max_payload_bytes: 1024
+		max_dedup_keys:    64
+		max_retries:       3
+		overflow:          .reject_new
+		journal:           journal.JournalConfig{
+			durability:       .buffered_write
+			checksum:         .crc32c
+			recovery:         .truncate_corrupt_tail
+			max_record_bytes: 4096
+			max_total_bytes:  262144
+		}
+	}
+	spool_val := open_file(jpath, cfg)!
+	mut spool := &Spool{}
+	unsafe {
+		*spool = spool_val
+	}
+	defer {
+		spool.destroy()
+		unsafe { free(spool) }
+	}
+
+	mut dev1 := iot.DeviceId{}
+	make_test_device_id_into('tenant-a', 'dev-off-1', mut dev1)!
+	defer {
+		dev1.destroy()
+	}
+	mut dev2 := iot.DeviceId{}
+	make_test_device_id_into('tenant-a', 'dev-off-2', mut dev2)!
+	defer {
+		dev2.destroy()
+	}
+	t0 := make_test_sample_time(1700000200, 2000)!
+
+	keys1 := ['k1-00', 'k1-01', 'k1-02', 'k1-03', 'k1-04', 'k1-05', 'k1-06', 'k1-07', 'k1-08',
+		'k1-09', 'k1-10', 'k1-11', 'k1-00', 'k1-01', 'k1-02']
+	keys2 := ['k2-00', 'k2-01', 'k2-02', 'k2-03', 'k2-04', 'k2-05', 'k2-06', 'k2-07', 'k2-08',
+		'k2-09', 'k2-10', 'k2-11']
+	defer {
+		unsafe {
+			(&array(&keys1)).free()
+			(&array(&keys2)).free()
+		}
+	}
+
+	mut gate := &OfflineTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w_e1 := &OfflineEnqWorkerArgs{
+		gate:   gate
+		spool:  spool
+		dev_id: &dev1
+		keys:   keys1
+		obs_at: t0
+	}
+	mut w_e2 := &OfflineEnqWorkerArgs{
+		gate:   gate
+		spool:  spool
+		dev_id: &dev2
+		keys:   keys2
+		obs_at: t0
+	}
+	mut w_d1 := &OfflineDrainWorkerArgs{
+		gate:  gate
+		spool: spool
+	}
+	mut w_d2 := &OfflineDrainWorkerArgs{
+		gate:  gate
+		spool: spool
+	}
+	defer {
+		unsafe {
+			free(w_e1)
+			free(w_e2)
+			free(w_d1)
+			free(w_d2)
+		}
+	}
+
+	mut e1_joined := false
+	mut e2_joined := false
+	mut d1_joined := false
+	mut d2_joined := false
+	t_e1 := spawn offline_enq_worker(w_e1)
+	t_e2 := spawn offline_enq_worker(w_e2)
+	t_d1 := spawn offline_drain_worker(w_d1)
+	t_d2 := spawn offline_drain_worker(w_d2)
+	defer {
+		gate.signal_stop()
+		if !e1_joined {
+			t_e1.wait()
+		}
+		if !e2_joined {
+			t_e2.wait()
+		}
+		if !d1_joined {
+			t_d1.wait()
+		}
+		if !d2_joined {
+			t_d2.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(4, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'offline tsan workers failed to become ready')
+	}
+	t_e1.wait()
+	e1_joined = true
+	t_e2.wait()
+	e2_joined = true
+
+	sw_drain := time.new_stopwatch()
+	mut drained := false
+	for sw_drain.elapsed() < 10 * time.second {
+		if spool.stats().acked_count == 24 {
+			drained = true
+			break
+		}
+		if gate.is_failed() {
+			break
+		}
+		time.sleep(1 * time.millisecond)
+	}
+	spool.sync()!
+	gate.signal_stop()
+	t_d1.wait()
+	d1_joined = true
+	t_d2.wait()
+	d2_joined = true
+
+	assert w_e1.unexpected_err == 0
+	assert w_e1.enqueued == 12
+	assert w_e1.deduped == 3
+	assert w_e2.unexpected_err == 0
+	assert w_e2.enqueued == 12
+	assert w_e2.deduped == 0
+	assert w_d1.unexpected_err == 0
+	assert w_d2.unexpected_err == 0
+	assert drained
+	assert w_d1.acked + w_d2.acked == 24
+	assert w_d1.retried + w_d2.retried == 12
+
+	spool.close()!
+
+	mut reopened := open_file(jpath, cfg)!
+	defer {
+		reopened.destroy()
+	}
+	ck := reopened.checkpoint()!
+	assert ck.is_valid()
+	assert ck.acked_count == 24
+	assert ck.committed_seq == 24
+	st := reopened.stats()
+	assert st.total_enqueued == 24
+	assert st.acked_count == 24
+	assert st.retry_count == 12
+	assert st.pending_count == 0
+	assert st.inflight_count == 0
 }

@@ -973,5 +973,6 @@ pub fn (mut m FirmwareManager) destroy() {
 	}
 	st.trusted_pub_key = []u8{}
 	st.mtx.unlock()
+	st.mtx.destroy()
 	unsafe { free(st) }
 }

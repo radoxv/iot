@@ -16,6 +16,7 @@ import security.capabilities
 import security.identity
 import security.primitives
 import security.updates
+import sync
 import time
 
 struct MockPolicyState {
@@ -1103,4 +1104,563 @@ fn test_fleet_monotonic_clock_regression_fails_closed_preserving_rate_window() !
 	assert r3.succeeded_count() == 0
 	assert r3.skipped_count() == 2
 	assert exec_state.calls == 2
+}
+
+struct FleetTsanGate {
+mut:
+	mtx          sync.Mutex
+	ready        int
+	go           bool
+	stop         bool
+	progress     int
+	closed_seen  int
+	primary_done bool
+	failed       bool
+}
+
+fn (mut g FleetTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FleetTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FleetTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g FleetTsanGate) progress_count() int {
+	g.mtx.lock()
+	p := g.progress
+	g.mtx.unlock()
+	return p
+}
+
+fn (mut g FleetTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FleetTsanGate) mark_closed_seen() {
+	g.mtx.lock()
+	g.closed_seen++
+	g.mtx.unlock()
+}
+
+fn (mut g FleetTsanGate) wait_closed_seen(timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.closed_seen > 0 {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g FleetTsanGate) mark_primary_done() {
+	g.mtx.lock()
+	g.primary_done = true
+	g.mtx.unlock()
+}
+
+fn (mut g FleetTsanGate) is_primary_done() bool {
+	g.mtx.lock()
+	d := g.primary_done
+	g.mtx.unlock()
+	return d
+}
+
+fn (mut g FleetTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g FleetTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g FleetTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct SyncPolicyState {
+mut:
+	mtx   sync.Mutex
+	calls int
+}
+
+fn sync_approve_fn(self voidptr, mut _ctx bctx.Context, _actor security.Principal, _tenant_id string, _group_id string, _group_revision u64, _mem_digest inspect.Digest, _target &firmware.FirmwareRef, _device_count int, _policy RolloutPolicy) ! {
+	mut st := unsafe { &SyncPolicyState(self) }
+	st.mtx.lock()
+	st.calls++
+	st.mtx.unlock()
+}
+
+struct SyncExecState {
+mut:
+	mtx           sync.Mutex
+	calls         int
+	pause_first   bool
+	in_apply      bool
+	release_apply bool
+}
+
+fn (mut s SyncExecState) is_in_apply() bool {
+	s.mtx.lock()
+	v := s.in_apply
+	s.mtx.unlock()
+	return v
+}
+
+fn (mut s SyncExecState) release() {
+	s.mtx.lock()
+	s.release_apply = true
+	s.mtx.unlock()
+}
+
+fn (mut s SyncExecState) call_count() int {
+	s.mtx.lock()
+	c := s.calls
+	s.mtx.unlock()
+	return c
+}
+
+fn sync_apply_fn(self voidptr, mut _ctx bctx.Context, _device_id &iot.DeviceId, _target &firmware.FirmwareRef) ! {
+	mut st := unsafe { &SyncExecState(self) }
+	st.mtx.lock()
+	st.calls++
+	should_pause := st.pause_first && st.calls == 1
+	if should_pause {
+		st.in_apply = true
+	}
+	st.mtx.unlock()
+	if should_pause {
+		for {
+			st.mtx.lock()
+			rel := st.release_apply
+			st.mtx.unlock()
+			if rel {
+				break
+			}
+			time.sleep(1 * time.millisecond)
+		}
+	}
+}
+
+struct FleetRolloutWorkerArgs {
+mut:
+	gate      &FleetTsanGate
+	flt       &Fleet
+	actor     security.Principal
+	tok       capabilities.CapabilityToken
+	grp       &registry.DeviceGroup
+	fw        &firmware.FirmwareRef
+	err_code  int
+	status    RolloutStatus
+	succeeded int
+}
+
+fn fleet_rollout_worker(args &FleetRolloutWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+		a.gate.mark_primary_done()
+	}
+	a.gate.mark_ready_and_wait()
+	mut rep := a.flt.execute_rollout(mut ctx, a.actor, a.tok, a.grp, a.fw, RolloutPolicy{
+		approval:                .require_independent_approval
+		max_failure_rate_ppm:    500_000
+		min_samples_before_halt: 2
+	}) or {
+		a.err_code = errors.code_of(err)
+		errors.destroy_error(err)
+		a.gate.mark_failed()
+		return
+	}
+	a.status = rep.status()
+	a.succeeded = rep.succeeded_count()
+	rep.destroy()
+}
+
+struct FleetObserverWorkerArgs {
+mut:
+	gate           &FleetTsanGate
+	flt            &Fleet
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	grp            &registry.DeviceGroup
+	mon            &health.HealthMonitor
+	now            provenance.SampleTime
+	polls          int
+	saw_closed     bool
+	unexpected_err int
+}
+
+fn fleet_observer_worker(args &FleetObserverWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		if mut hrep := a.flt.health(mut ctx, a.actor, a.tok, a.grp, mut a.mon, a.now) {
+			if hrep.total_devices() != 3 {
+				hrep.destroy()
+				a.unexpected_err = -1
+				a.gate.mark_failed()
+				return
+			}
+			hrep.destroy()
+			a.polls++
+			a.gate.mark_progress()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+			} else {
+				a.unexpected_err = code
+				a.gate.mark_failed()
+				return
+			}
+		}
+		n_aud := a.flt.audit_len()
+		_ = a.flt.audit_head_digest()
+		if n_aud > 0 {
+			if mut entry := a.flt.audit_entry_at(0) {
+				entry.destroy()
+			} else {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+		}
+		a.flt.verify_audit_chain() or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+	}
+}
+
+fn test_concurrent_fleet_rollout_health_audit_and_close_tsan() ! {
+	mut mc := base_clock.new_manual_clock(base_clock.from_v_time(time.unix(1700000100),
+		.manual)!, 1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	now := provenance.from_instant(mc.monotonic_now()!)!
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut cap_reg := capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     32
+		max_delegation_depth: 4
+		clock:                clk
+	})!
+	defer {
+		cap_reg.destroy()
+	}
+	mut reg := registry.open_memory(registry.RegistryConfig{
+		tenant_id:             'tenant-acme'
+		persistence:           .memory_only
+		max_devices:           16
+		max_groups:            4
+		max_members_per_group: 8
+		max_page_size:         8
+	}, mut cap_reg)!
+	defer {
+		reg.destroy()
+	}
+	mut roles := []string{cap: 1}
+	unsafe { roles.flags.set(.noslices) }
+	roles << 'operator'.clone()
+	defer {
+		unsafe { roles.free() }
+	}
+	mut actor := security.new_owned_principal('op-tsan', 'idp.acme.test', 'tenant-acme',
+		roles)!
+	defer {
+		actor.destroy()
+	}
+	reg_scope := registry.scope_for_tenant('tenant-acme')!
+	defer {
+		unsafe { reg_scope.free() }
+	}
+	reg_tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           reg_scope
+		tenant_id:       'tenant-acme'
+		rights:          registry.right_read | registry.right_write
+		expires_at_unix: 1700003600
+	})!
+	flt_scope := scope_for_tenant('tenant-acme')!
+	defer {
+		unsafe { flt_scope.free() }
+	}
+	flt_tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           flt_scope
+		tenant_id:       'tenant-acme'
+		rights:          right_read | right_write
+		expires_at_unix: 1700003600
+	})!
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	register_test_device(mut reg, &ctx, actor, reg_tok, clk, 'tenant-acme', 'dev-1', now)!
+	register_test_device(mut reg, &ctx, actor, reg_tok, clk, 'tenant-acme', 'dev-2', now)!
+	register_test_device(mut reg, &ctx, actor, reg_tok, clk, 'tenant-acme', 'dev-3', now)!
+
+	mut members := []string{cap: 3}
+	unsafe { members.flags.set(.noslices) }
+	members << 'dev-1'.clone()
+	members << 'dev-2'.clone()
+	members << 'dev-3'.clone()
+	defer {
+		unsafe { members.free() }
+	}
+	mut grp := reg.set_group(&ctx, actor, reg_tok, 'grp-tsan', members, 0)!
+	defer {
+		grp.destroy()
+	}
+
+	mon_val := health.new_health_monitor(health.HealthConfig{
+		tenant_id:                  'tenant-acme'
+		max_devices:                8
+		max_diagnostics_per_device: 4
+		max_maintenance_events:     4
+		max_identifier_bytes:       64
+		max_detail_bytes:           128
+		overflow:                   .drop_oldest
+		redactor:                   red_ref
+	})!
+	mut mon := &health.HealthMonitor{}
+	unsafe {
+		*mon = mon_val
+	}
+	defer {
+		mon.destroy()
+		unsafe { free(mon) }
+	}
+
+	mut pol_st := &SyncPolicyState{}
+	pol_st.mtx.init()
+	defer {
+		pol_st.mtx.destroy()
+		unsafe { free(pol_st) }
+	}
+	mut exec_st := &SyncExecState{
+		pause_first: true
+	}
+	exec_st.mtx.init()
+	defer {
+		exec_st.mtx.destroy()
+		unsafe { free(exec_st) }
+	}
+
+	flt_val := new_fleet(FleetConfig{
+		tenant_id:             'tenant-acme'
+		max_rollout_devices:   8
+		rate_limit_per_window: 16
+		rate_window:           10 * time.second
+		clock:                 clk
+		audit_log:             security.AuditConfig{
+			max_entries:          32
+			max_identifier_bytes: 64
+			max_detail_bytes:     128
+			redactor:             red_ref
+			clock:                clk
+		}
+	}, ChangePolicyRef{
+		self:       voidptr(pol_st)
+		name:       'sync-policy'
+		approve_fn: sync_approve_fn
+	}, RolloutExecutorRef{
+		self:     voidptr(exec_st)
+		name:     'sync-exec'
+		apply_fn: sync_apply_fn
+	}, mut cap_reg, mut reg)!
+	mut flt := &Fleet{}
+	unsafe {
+		*flt = flt_val
+	}
+	defer {
+		flt.destroy()
+		unsafe { free(flt) }
+	}
+
+	mut fw := make_test_firmware('board-tsan')!
+	defer {
+		fw.destroy()
+	}
+
+	mut gate := &FleetTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w_rollout := &FleetRolloutWorkerArgs{
+		gate:  gate
+		flt:   flt
+		actor: actor
+		tok:   flt_tok
+		grp:   &grp
+		fw:    &fw
+	}
+	mut w_obs := &FleetObserverWorkerArgs{
+		gate:  gate
+		flt:   flt
+		actor: actor
+		tok:   flt_tok
+		grp:   &grp
+		mon:   mon
+		now:   now
+	}
+	defer {
+		unsafe {
+			free(w_rollout)
+			free(w_obs)
+		}
+	}
+
+	mut rollout_joined := false
+	mut obs_joined := false
+	t_rollout := spawn fleet_rollout_worker(w_rollout)
+	t_obs := spawn fleet_observer_worker(w_obs)
+	defer {
+		gate.signal_stop()
+		exec_st.release()
+		if !rollout_joined {
+			t_rollout.wait()
+		}
+		if !obs_joined {
+			t_obs.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(2, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'fleet tsan workers failed to become ready')
+	}
+	sw_apply := time.new_stopwatch()
+	for !exec_st.is_in_apply() && !gate.is_primary_done() && sw_apply.elapsed() < 5 * time.second {
+		time.sleep(1 * time.millisecond)
+	}
+	if !exec_st.is_in_apply() {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'rollout worker exited or timed out before apply_fn')
+	}
+	prog_before_pause := gate.progress_count()
+	if !gate.wait_progress(prog_before_pause + 1, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'fleet observer made no progress during paused rollout')
+	}
+
+	// While rollout is active outside st.mtx, concurrent execute_rollout must reject with err_limit_exceeded.
+	mut dup_rollout_code := 0
+	if mut dup := flt.execute_rollout(mut ctx, actor, flt_tok, &grp, &fw, RolloutPolicy{
+		approval:                .require_independent_approval
+		max_failure_rate_ppm:    500_000
+		min_samples_before_halt: 2
+	}) {
+		dup.destroy()
+		return errors.new_literal(err_invalid_input, .conflict, 'concurrent execute_rollout unexpectedly succeeded')
+	} else {
+		dup_rollout_code = errors.code_of(err)
+		errors.destroy_error(err)
+	}
+
+	mut hmain := flt.health(mut ctx, actor, flt_tok, &grp, mut mon, now)!
+	hmain_total := hmain.total_devices()
+	hmain.destroy()
+
+	exec_st.release()
+	t_rollout.wait()
+	rollout_joined = true
+
+	prog_after_rollout := gate.progress_count()
+	if !gate.wait_progress(prog_after_rollout + 1, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'fleet observer made no progress after rollout completion')
+	}
+
+	flt.close()
+	closed_ack := gate.wait_closed_seen(5 * time.second)
+	gate.signal_stop()
+	t_obs.wait()
+	obs_joined = true
+
+	assert dup_rollout_code == err_limit_exceeded
+	assert hmain_total == 3
+	assert w_rollout.err_code == 0
+	assert w_rollout.status == .completed
+	assert w_rollout.succeeded == 3
+	assert exec_st.call_count() == 3
+	assert closed_ack
+	assert w_obs.unexpected_err == 0
+	assert w_obs.polls > 0
+	assert w_obs.saw_closed
+	assert flt.audit_len() == 1
+	flt.verify_audit_chain()!
 }
