@@ -17,7 +17,7 @@ import security.updates
 import time
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 
 // Local stable error codes for root module iot (140000..140099).
 pub const err_invalid_config = 140001
