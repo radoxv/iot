@@ -1025,3 +1025,295 @@ fn test_drop_oldest_out_of_order_ack_retry_unclean_recovery() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn recover_inflight_for_test(st_ro &SpoolState) ! {
+	mut st := unsafe { &SpoolState(st_ro) }
+	recover_inflight_entries(mut st)!
+}
+
+fn make_test_dedup_key(idx int) string {
+	mut raw := unsafe { malloc_noscan(6) }
+	unsafe {
+		raw[0] = `r`
+		raw[1] = `e`
+		raw[2] = `-`
+		raw[3] = u8(`0` + (idx / 10) % 10)
+		raw[4] = u8(`0` + idx % 10)
+		raw[5] = 0
+		return raw.vstring_with_len(5)
+	}
+}
+
+fn run_saturated_recovery_writer(path string, cfg SpoolConfig, ctx &bctx.Context, dev &iot.DeviceId, pay []u8, ts provenance.SampleTime, q quality.Quality) !Checkpoint {
+	mut s := &Spool{}
+	defer {
+		s.destroy()
+		unsafe { free(s) }
+	}
+	s_val := open_file(path, cfg)!
+	unsafe {
+		*s = s_val
+	}
+	_ = s.enqueue(ctx, dev, 'k-sat-1', pay, ts, q)!
+	_ = s.enqueue(ctx, dev, 'k-sat-2', pay, ts, q)!
+	d1 := s.mark_inflight(ctx, 1, 100)!
+	s.state.entries[0].state_val = DeliveryState{
+		...d1
+		attempts: max_u32
+	}
+	recover_inflight_for_test(s.state)!
+	assert s.delivery_state(1)!.status == .dead_letter
+	assert s.stats().dead_letter_count == 1
+	assert s.stats().retry_count == 1
+	assert s.stats().pending_count == 1
+	assert s.stats().inflight_count == 0
+	ck1 := s.checkpoint()!
+	assert ck1.is_valid()
+	assert ck1.committed_seq == 1
+	assert ck1.dead_letter_count == 1
+
+	d2 := s.mark_inflight(ctx, 2, 200)!
+	ck2 := s.ack(ctx, 2, d2.attempt_id)!
+	assert ck2.is_valid()
+	assert ck2.committed_seq == 2
+	assert ck2.acked_count == 1
+	assert ck2.dead_letter_count == 1
+	s.close()!
+	return ck2
+}
+
+fn test_sample_time_reopen_repersist_and_crash_max_retries() ! {
+	tdir := os.temp_dir()
+	sep := os.path_separator
+	pid := os.getpid()
+	p_spool1 := '${tdir}${sep}iot_offline_st_s1_${pid}.jrnl'
+	p_spool2 := '${tdir}${sep}iot_offline_st_s2_${pid}.jrnl'
+	p_retry1 := '${tdir}${sep}iot_offline_retry1_${pid}.jrnl'
+	p_retry2 := '${tdir}${sep}iot_offline_retry2_${pid}.jrnl'
+	p_sat := '${tdir}${sep}iot_offline_sat_${pid}.jrnl'
+	p_sat2 := '${tdir}${sep}iot_offline_sat2_${pid}.jrnl'
+	unsafe { tdir.free() }
+	paths := [p_spool1, p_spool2, p_retry1, p_retry2, p_sat, p_sat2]
+	defer {
+		for p in paths {
+			if os.exists(p) {
+				os.rm(p) or {}
+			}
+			unsafe { p.free() }
+		}
+		unsafe { (&array(&paths)).free() }
+	}
+	for p in paths {
+		if os.exists(p) {
+			os.rm(p)!
+		}
+	}
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut dev := iot.DeviceId{}
+	make_test_device_id_into('tenant-a', 'dev-st-persist', mut dev)!
+	defer {
+		dev.destroy()
+	}
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700001000), .manual)!,
+		777_000)!
+	defer {
+		mc.destroy()
+	}
+	wall := clock.from_v_time(time.unix(1700001000), .manual)!
+	t_wall := provenance.from_wall(wall)!
+	t_ml := provenance.from_instant(clock.monotonic_now())!
+	t_mm := provenance.from_instant_with_wall(mc.monotonic_now()!, wall)!
+	t_ext_low := provenance.from_device_clock(42, 1000)!
+	t_ext_hi62 := provenance.from_device_clock(u64(1) << 62, 123)!
+	t_ext_max := provenance.from_device_clock_with_wall(max_u64, 456, wall)!
+	q0 := quality.valid()
+	mut pay := [u8(`o`), `k`]
+	defer {
+		unsafe { pay.free() }
+	}
+
+	// 1. Every accepted SampleTime survives close -> reopen -> re-enqueue into 2nd spool -> close -> reopen.
+	cfg := make_test_cfg('tenant-a', 8, 16, 3, .reject_new)
+	{
+		mut s1 := open_file(p_spool1, cfg)!
+		defer {
+			s1.destroy()
+		}
+		_ = s1.enqueue(&ctx, &dev, 'k-wall', pay, t_wall, q0)!
+		_ = s1.enqueue(&ctx, &dev, 'k-ml', pay, t_ml, q0)!
+		_ = s1.enqueue(&ctx, &dev, 'k-mm', pay, t_mm, q0)!
+		_ = s1.enqueue(&ctx, &dev, 'k-low', pay, t_ext_low, q0)!
+		_ = s1.enqueue(&ctx, &dev, 'k-hi62', pay, t_ext_hi62, q0)!
+		_ = s1.enqueue(&ctx, &dev, 'k-max', pay, t_ext_max, q0)!
+		s1.close()!
+	}
+
+	mut s1_re := open_file(p_spool1, cfg)!
+	defer {
+		s1_re.destroy()
+	}
+	mut b1 := s1_re.pending(8)!
+	defer {
+		b1.destroy()
+	}
+	assert b1.len() == 6
+
+	{
+		mut s2 := open_file(p_spool2, cfg)!
+		defer {
+			s2.destroy()
+		}
+		for i := 0; i < b1.len(); i++ {
+			mut e := b1.at(i)!
+			defer {
+				e.destroy()
+			}
+			mut dk := make_test_dedup_key(i)
+			defer {
+				unsafe { dk.free() }
+			}
+			_ = s2.enqueue(&ctx, &dev, dk, e.payload_view(), e.observed_at(), e.quality())!
+		}
+		s2.close()!
+	}
+
+	mut s2_re := open_file(p_spool2, cfg)!
+	defer {
+		s2_re.destroy()
+	}
+	mut b2 := s2_re.pending(8)!
+	defer {
+		b2.destroy()
+	}
+	assert b2.len() == 6
+	for i := 0; i < b2.len(); i++ {
+		mut e1 := b1.at(i)!
+		defer {
+			e1.destroy()
+		}
+		mut e2 := b2.at(i)!
+		defer {
+			e2.destroy()
+		}
+		assert e2.observed_at().same_domain(e1.observed_at())
+		assert (e2.observed_at().monotonic_ns() or { u64(0) }) == (e1.observed_at().monotonic_ns() or {
+			u64(0)
+		})
+	}
+
+	// 2. Crash-recovery max_retries semantics:
+	// (a) max_retries=2: 1 crash-interrupted inflight counts toward attempts, so the next failed
+	//     record_retry (attempts == 2 >= max_retries) transitions directly to .dead_letter.
+	cfg_r2 := make_test_cfg('tenant-a', 4, 8, 2, .reject_new)
+	{
+		mut sr2 := open_file(p_retry2, cfg_r2)!
+		defer {
+			sr2.destroy() // simulate crash before ack/record_retry
+		}
+		_ = sr2.enqueue(&ctx, &dev, 'k-r2', pay, t_ext_low, q0)!
+		_ = sr2.mark_inflight(&ctx, 1, 100)!
+	}
+
+	mut sr2_re := open_file(p_retry2, cfg_r2)!
+	defer {
+		sr2_re.destroy()
+	}
+	assert sr2_re.delivery_state(1)!.status == .retry_scheduled
+	assert sr2_re.delivery_state(1)!.attempts == 1
+	d_r2 := sr2_re.mark_inflight(&ctx, 1, 200)!
+	assert d_r2.attempts == 2
+	dl_r2 := sr2_re.record_retry(&ctx, 1, d_r2.attempt_id, -9, 250)!
+	assert dl_r2.status == .dead_letter
+
+	// (b) max_retries=1: crash while inflight at attempts == max_retries recovers to
+	//     .retry_scheduled (unknown outcome, not auto-dead-lettered); post-crash ack still commits.
+	cfg_r1 := make_test_cfg('tenant-a', 4, 8, 1, .reject_new)
+	{
+		mut sr1 := open_file(p_retry1, cfg_r1)!
+		defer {
+			sr1.destroy() // simulate crash at attempts == max_retries
+		}
+		_ = sr1.enqueue(&ctx, &dev, 'k-r1', pay, t_ext_hi62, q0)!
+		_ = sr1.mark_inflight(&ctx, 1, 100)!
+	}
+
+	mut sr1_re := open_file(p_retry1, cfg_r1)!
+	defer {
+		sr1_re.destroy()
+	}
+	assert sr1_re.delivery_state(1)!.status == .retry_scheduled
+	assert sr1_re.delivery_state(1)!.attempts == 1
+	d_r1 := sr1_re.mark_inflight(&ctx, 1, 200)!
+	assert d_r1.attempts == 2
+	ck_r1 := sr1_re.ack(&ctx, 1, d_r1.attempt_id)!
+	assert ck_r1.committed_seq == 1
+	assert sr1_re.delivery_state(1)!.status == .acked
+
+	// (c) Saturated u32 attempt counter: live mark_inflight rejects with err_limit_exceeded,
+	//     and crash recovery with inflight attempts == max_u32 transitions to .dead_letter
+	//     so checkpoint advancement never stalls.
+	{
+		mut s_sat := open_file(p_sat, cfg_r1)!
+		defer {
+			s_sat.destroy()
+		}
+		_ = s_sat.enqueue(&ctx, &dev, 'k-sat', pay, t_ext_low, q0)!
+		// Live guard when attempts == max_u32 on a .retry_scheduled entry.
+		s_sat.state.entries[0].state_val = DeliveryState{
+			seq:        1
+			attempt_id: 1
+			status:     .retry_scheduled
+			attempts:   max_u32
+		}
+		if _ := s_sat.mark_inflight(&ctx, 1, 300) {
+			assert false, 'saturated attempts must fail with err_limit_exceeded'
+		} else {
+			assert errors.code_of(err) == err_limit_exceeded
+			errors.destroy_error(err)
+		}
+		// Simulate crash recovery of an inflight entry whose attempts reached max_u32.
+		s_sat.state.entries[0].state_val = DeliveryState{
+			seq:        1
+			attempt_id: 1
+			status:     .retry_scheduled
+			attempts:   max_u32 - 1
+		}
+		d_sat := s_sat.mark_inflight(&ctx, 1, 400)!
+		assert d_sat.attempts == max_u32
+		// Verify replay_journal_into_state rejects a crafted wraparound (attempts == 0 after max_u32),
+		// while a valid crash at attempts == max_u32 transitions to .dead_letter and advances ckpt.
+	}
+	// Construct a file-backed spool with entry 1 inflight at attempts == max_u32 and entry 2 pending:
+	// verify recover_inflight_entries durably appends a .dead_letter rec_retry for entry 1,
+	// subsequent mark_inflight+ack on entry 2 advances checkpoint to seq 2, and a real file-backed
+	// reopen reconciles the full journal and checkpoint bit-for-bit without err_corrupt.
+	expected_sat_ckpt := run_saturated_recovery_writer(p_sat2, cfg_r1, &ctx, &dev, pay,
+		t_ext_low, q0)!
+
+	mut s_sat2_re := open_file(p_sat2, cfg_r1)!
+	defer {
+		s_sat2_re.destroy()
+	}
+	ck_sat_re := s_sat2_re.checkpoint()!
+	assert ck_sat_re.is_valid()
+	assert ck_sat_re.committed_seq == 2
+	assert ck_sat_re.acked_count == 1
+	assert ck_sat_re.dead_letter_count == 1
+	assert ck_sat_re.checksum == expected_sat_ckpt.checksum
+	assert s_sat2_re.delivery_state(1)!.status == .dead_letter
+	assert s_sat2_re.delivery_state(2)!.status == .acked
+	assert s_sat2_re.stats().retry_count == 1
+
+	// Also confirm replay rejects a crafted jump (0 -> max_u32) in p_sat as err_corrupt.
+	if mut s_sat_f := open_file(p_sat, cfg_r1) {
+		s_sat_f.destroy()
+		assert false, 'crafted attempts jump must fail replay as err_corrupt'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+}

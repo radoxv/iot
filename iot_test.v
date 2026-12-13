@@ -866,3 +866,169 @@ fn test_persisted_seal_and_domain_separation() ! {
 	assert dec_ext1.same_domain(t_ext1)
 	assert !dec_ext1.same_domain(dec_mono)
 }
+
+fn test_sample_time_high_bit_and_repersistence_roundtrip() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+		5_000_000)!
+	defer {
+		mc.destroy()
+	}
+	wall := clock.new_timestamp(1700000123, 456_789_000, 60, .fixed_offset, 0, .manual)!
+	neg_wall := clock.new_timestamp(-1, 999_999_999, 0, .utc_z, 0, .manual)!
+
+	mut tbuf := []u8{len: 36, cap: 36}
+	unsafe { tbuf.flags.set(.noslices) }
+	defer {
+		unsafe { tbuf.free() }
+	}
+
+	// High-bit external_device clock IDs (bits 62..63 set) encode under v2 tag 5 and
+	// survive both initial decode and re-persistence cleanly.
+	high_ids := [
+		u64(1) << 62,
+		u64(1) << 63,
+		(u64(3) << 62) | u64(42),
+		max_u64,
+	]
+	defer {
+		unsafe { high_ids.free() }
+	}
+	for cid in high_ids {
+		t_hi := provenance.from_device_clock_with_wall(cid, u64(987_654), wall)!
+		_ = encode_sample_time_into(t_hi, mut tbuf)!
+		assert tbuf[0] == u8(5)
+		d1, n1 := decode_sample_time(tbuf)!
+		assert n1 == 36
+		assert d1.domain() == .external_device
+		assert d1.domain_id() == cid
+		assert (d1.monotonic_ns() or { u64(0) }) == u64(987_654)
+		assert (d1.wall() or { clock.Timestamp{} }).equals_instant(wall)
+		// Re-persist decoded SampleTime.
+		_ = encode_sample_time_into(d1, mut tbuf)!
+		assert tbuf[0] == u8(5)
+		d2, _ := decode_sample_time(tbuf)!
+		assert d2.same_domain(d1)
+		assert (d2.monotonic_ns() or { u64(0) }) == u64(987_654)
+	}
+
+	// Low-bit external_device stays canonical v1 tag 4.
+	t_low := provenance.from_device_clock((u64(1) << 62) - 1, u64(77))!
+	_ = encode_sample_time_into(t_low, mut tbuf)!
+	assert tbuf[0] == u8(4)
+	d_low, _ := decode_sample_time(tbuf)!
+	assert d_low.same_domain(t_low)
+
+	// Rehydrated monotonic_local and monotonic_manual re-persist cleanly under v2 tag 5
+	// and remain disjoint from each other and from low-bit external_device.
+	t_ml := provenance.from_instant(clock.monotonic_now())!
+	_ = encode_sample_time_into(t_ml, mut tbuf)!
+	assert tbuf[0] == u8(provenance.ClockDomain.monotonic_local)
+	d_ml1, _ := decode_sample_time(tbuf)!
+	assert d_ml1.domain() == .external_device
+	assert d_ml1.domain_id() == persisted_monotonic_local_clock_id
+	_ = encode_sample_time_into(d_ml1, mut tbuf)!
+	assert tbuf[0] == u8(5)
+	d_ml2, _ := decode_sample_time(tbuf)!
+	assert d_ml2.same_domain(d_ml1)
+	assert (d_ml2.monotonic_ns() or { u64(0) }) == (t_ml.monotonic_ns() or { u64(1) })
+
+	t_mm := provenance.from_instant_with_wall(mc.monotonic_now()!, wall)!
+	_ = encode_sample_time_into(t_mm, mut tbuf)!
+	assert tbuf[0] == u8(provenance.ClockDomain.monotonic_manual)
+	d_mm1, _ := decode_sample_time(tbuf)!
+	assert d_mm1.domain() == .external_device
+	assert !d_mm1.same_domain(d_ml1)
+	assert !d_mm1.same_domain(d_low)
+	_ = encode_sample_time_into(d_mm1, mut tbuf)!
+	assert tbuf[0] == u8(5)
+	d_mm2, _ := decode_sample_time(tbuf)!
+	assert d_mm2.same_domain(d_mm1)
+	assert (d_mm2.monotonic_ns() or { u64(0) }) == u64(5_000_000)
+
+	// Wall UTC including pre-1970 negative seconds round-trips cleanly.
+	t_w := provenance.from_wall(neg_wall)!
+	_ = encode_sample_time_into(t_w, mut tbuf)!
+	assert tbuf[0] == u8(provenance.ClockDomain.wall_utc)
+	d_w, _ := decode_sample_time(tbuf)!
+	assert d_w.domain() == .wall_utc
+	assert (d_w.wall() or { clock.Timestamp{} }).equals_instant(neg_wall)
+
+	// DeviceStatus persisted round-trip + re-persistence with high-bit clock ID.
+	t_hi_status := provenance.from_device_clock(u64(1) << 62, u64(444))!
+	st_hi := new_device_status(DeviceStatusConfig{
+		connectivity:    .online
+		quality:         quality.valid()
+		observed_at:     t_hi_status
+		max_age:         10 * time.second
+		status_revision: 3
+	})!
+	mut sbuf := []u8{len: 59, cap: 59}
+	unsafe { sbuf.flags.set(.noslices) }
+	defer {
+		unsafe { sbuf.free() }
+	}
+	assert st_hi.encode_persisted_into(mut sbuf)! == 59
+	st_dec1, _ := decode_persisted_device_status(sbuf)!
+	assert st_dec1.observed_at().same_domain(t_hi_status)
+	assert st_dec1.encode_persisted_into(mut sbuf)! == 59
+	st_dec2, _ := decode_persisted_device_status(sbuf)!
+	assert st_dec2.observed_at().same_domain(t_hi_status)
+
+	// Non-canonical / corrupt wire encodings must fail closed with .corrupt.
+	// 1. Tag 4 with high bit set.
+	_ = encode_sample_time_into(t_hi_status, mut tbuf)!
+	tbuf[0] = u8(provenance.ClockDomain.external_device)
+	if _, _ := decode_sample_time(tbuf) {
+		assert false, 'tag 4 with high-bit clock_id must fail'
+	} else {
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+	// 2. Tag 5 with low-bit clock_id.
+	_ = encode_sample_time_into(t_low, mut tbuf)!
+	tbuf[0] = u8(5)
+	if _, _ := decode_sample_time(tbuf) {
+		assert false, 'tag 5 with low-bit clock_id must fail'
+	} else {
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+	// 3. Invalid has_wall flag (> 1).
+	_ = encode_sample_time_into(t_low, mut tbuf)!
+	tbuf[17] = u8(2)
+	if _, _ := decode_sample_time(tbuf) {
+		assert false, 'invalid has_wall flag must fail'
+	} else {
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+	// 4. monotonic_local with non-zero dom_id.
+	_ = encode_sample_time_into(t_ml, mut tbuf)!
+	tbuf[1] = u8(1)
+	if _, _ := decode_sample_time(tbuf) {
+		assert false, 'monotonic_local with non-zero dom_id must fail'
+	} else {
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+	// 5. monotonic_manual with zero dom_id.
+	_ = encode_sample_time_into(t_mm, mut tbuf)!
+	for i := 1; i < 9; i++ {
+		tbuf[i] = 0
+	}
+	if _, _ := decode_sample_time(tbuf) {
+		assert false, 'monotonic_manual with zero dom_id must fail'
+	} else {
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+	// 6. Non-zero trailing wall bytes when has_wall == 0.
+	_ = encode_sample_time_into(t_low, mut tbuf)!
+	tbuf[20] = u8(0x01)
+	if _, _ := decode_sample_time(tbuf) {
+		assert false, 'non-zero absent-wall bytes must fail'
+	} else {
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+}
