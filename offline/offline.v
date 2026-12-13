@@ -304,6 +304,10 @@ pub enum DeliveryStatus {
 }
 
 // SpoolConfig configures tenant scope, capacity, dedup window (>= max_entries), retry ceiling, overflow policy, and journal.
+// max_retries bounds the recorded failure threshold: DeliveryState.attempts increments on every
+// mark_inflight dispatch (including dispatches interrupted by a crash before ack/record_retry),
+// crash recovery restores .inflight entries to .retry_scheduled without auto-dead-lettering
+// unconfirmed dispatches, and record_retry transitions to .dead_letter once attempts >= max_retries.
 pub struct SpoolConfig {
 pub:
 	tenant_id         string
@@ -1228,12 +1232,12 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 			cur_val := st.entries[idx].state_val
 			cur_st := cur_val.status
 			valid_normal := (cur_st == .pending || cur_st == .retry_scheduled) && attempt_id > 0
-				&& attempts == cur_val.attempts + 1
+				&& cur_val.attempts < max_u32 && attempts == cur_val.attempts + 1
 			// A prior process may have crashed while an entry was .inflight; on reopen
 			// that entry recovers in-memory to .retry_scheduled and a subsequent
 			// mark_inflight appends another rec_mark_inflight with strictly higher attempt_id.
 			valid_post_crash_redispatch := cur_st == .inflight && attempt_id > cur_val.attempt_id
-				&& attempts == cur_val.attempts + 1
+				&& cur_val.attempts < max_u32 && attempts == cur_val.attempts + 1
 			if !valid_normal && !valid_post_crash_redispatch {
 				jrec.destroy()
 				cur.destroy()
@@ -1475,8 +1479,61 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 		jrec.destroy()
 	}
 	cur.destroy()
+	recover_inflight_entries(mut st)!
+}
 
-	// Crash recovery: any entry left .inflight recovers deterministically to .retry_scheduled.
+fn recover_inflight_entries(mut st SpoolState) ! {
+	// Crash recovery: any entry left .inflight with attempts < max_u32 recovers
+	// deterministically to .retry_scheduled (even if attempts >= max_retries) because
+	// an interrupted dispatch has unknown delivery outcome; its accumulated attempts
+	// remain preserved so a subsequent record_retry fails to .dead_letter once
+	// attempts >= max_retries, while a subsequent ack still commits cleanly.
+	// If attempts already saturated max_u32, mark_inflight cannot increment further,
+	// so recovery durably appends a .dead_letter rec_retry record (matching normal
+	// replay accounting bit-for-bit) to prevent permanent checkpoint stalls.
+	mut saturated_seqs := []u64{cap: st.entries.len}
+	unsafe { saturated_seqs.flags.set(.noslices) }
+	defer {
+		unsafe { saturated_seqs.free() }
+	}
+	for i := 0; i < st.entries.len; i++ {
+		if st.entries[i].state_val.status == .inflight
+			&& st.entries[i].state_val.attempts == max_u32 {
+			saturated_seqs << st.entries[i].seq_val
+		}
+	}
+	for seq in saturated_seqs {
+		idx := find_entry_index(st.entries, seq)
+		if idx < 0 {
+			continue
+		}
+		cur := st.entries[idx].state_val
+		old_state := cur
+		st.entries[idx].state_val = DeliveryState{
+			...cur
+			status:          .dead_letter
+			last_error_code: err_limit_exceeded
+		}
+		new_dl := st.stats.dead_letter_count + 1
+		new_committed := compute_committed_seq(st)
+		next_ckpt := build_checkpoint(st.journal_id, new_committed, st.stats.acked_count,
+			new_dl) or {
+			st.entries[idx].state_val = old_state
+			return err
+		}
+		append_journal_retry(mut st, cur.seq, cur.attempt_id, .dead_letter, err_limit_exceeded,
+			cur.last_attempt_ns, next_ckpt) or {
+			st.entries[idx].state_val = old_state
+			return err
+		}
+		st.ckpt = next_ckpt
+		st.stats = SpoolStats{
+			...st.stats
+			retry_count:       st.stats.retry_count + 1
+			dead_letter_count: new_dl
+		}
+		reclaim_committed_acked(mut st, next_ckpt.committed_seq)
+	}
 	mut pending_cnt := 0
 	for i := 0; i < st.entries.len; i++ {
 		if st.entries[i].state_val.status == .inflight {
@@ -1820,6 +1877,9 @@ pub fn (mut s Spool) mark_inflight(ctx &bctx.Context, seq u64, now_ns u64) !Deli
 	if cur.status != .pending && cur.status != .retry_scheduled {
 		return errors.new_literal(err_invalid_state, .conflict, 'entry is not pending or retry_scheduled')
 	}
+	if cur.attempts == max_u32 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'attempt counter overflow')
+	}
 	attempt_id := st.next_attempt_id
 	attempts := cur.attempts + 1
 	append_journal_mark_inflight(mut st, seq, attempt_id, attempts, now_ns)!
@@ -1900,7 +1960,8 @@ pub fn (mut s Spool) ack(ctx &bctx.Context, seq u64, attempt_id u64) !Checkpoint
 }
 
 // record_retry records a failed attempt for (seq, attempt_id), transitioning to .retry_scheduled
-// or .dead_letter when attempts >= max_retries. Rejects mismatched attempt_id with err_stale_attempt.
+// or .dead_letter when attempts >= max_retries (where attempts includes prior crash-interrupted
+// mark_inflight dispatches). Rejects mismatched attempt_id with err_stale_attempt.
 pub fn (mut s Spool) record_retry(ctx &bctx.Context, seq u64, attempt_id u64, error_code int, now_ns u64) !DeliveryState {
 	mut st := check_spool_open(s)!
 	check_ctx(ctx)!

@@ -4,6 +4,31 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+## 0.1.2
+
+- **`iot` & `iot.offline` persisted `SampleTime` v2 high-bit separation:** encode
+  high-bit `.external_device` clock IDs (`bits 62..63`, including re-persisted
+  rehydrated process-local monotonic timestamps) under canonical v2 domain tag
+  `5` in `encode_sample_time_into`/`decode_sample_time`, export the reserved
+  monotonic rehydration constants (`persisted_monotonic_domain_mask`,
+  `persisted_monotonic_local_clock_id`, `persisted_monotonic_manual_prefix`),
+  and tighten persisted domain/wall-flag/absent-wall-zero validation so every
+  `SampleTime` accepted by `Spool.enqueue` survives close/reopen and
+  re-persistence without `err_corrupt`.
+  - *Compatibility & aliasing boundaries:* low-bit `external_device` IDs
+    (`< 1 << 62`) stay disjoint from rehydrated monotonic domains; high-bit
+    `external_device` IDs share bits `62..63` with rehydrated monotonic domains
+    and `monotonic_manual` IDs project modulo `2^62`; wall timestamps preserve
+    exact instant/offset/kind/source (`frac_digits` normalizes to `0`). Stores
+    written by `0.1.2` containing v2 tag-`5` frames cannot be read by
+    `0.1.0`/`0.1.1`, and legacy `0.1.0`/`0.1.1` tag-`4` frames with bits
+    `62..63` set remain rejected as corrupt.
+- **`iot.offline` crash-recovery retry semantics:** guard `attempts` against
+  `u32` wraparound in `mark_inflight` and journal replay, transition
+  `max_u32`-saturated `.inflight` entries to `.dead_letter` on recovery so
+  checkpoint advancement never stalls, and document/test how crash-interrupted
+  `.inflight` dispatches interact with `max_retries`.
+
 ## 0.1.1
 
 - **`iot.offline` crash recovery:** allow valid monotonic post-crash

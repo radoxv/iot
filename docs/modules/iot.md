@@ -12,7 +12,10 @@ clock-domain freshness-checked `DeviceStatus`, and the composed `Device` record.
 
 ## Key Types & Signatures
 
-- `pub const version = '0.1.1'`
+- `pub const version = '0.1.2'`
+- `pub const persisted_monotonic_domain_mask = u64(3) << 62`,
+  `pub const persisted_monotonic_local_clock_id = u64(1) << 62`,
+  `pub const persisted_monotonic_manual_prefix = u64(1) << 63`
 - `pub fn discovery_is_authenticated() bool` (always `false`)
 - `pub enum IdentityTrust { unset, unverified_discovery_hint, authenticated_credential, attested_hardware }`
 - `pub enum ConnectivityState { unset, online, degraded, offline, unknown }`
@@ -25,10 +28,17 @@ clock-domain freshness-checked `DeviceStatus`, and the composed `Device` record.
   `unseal_persisted_device_id(src []u8, &primitives.Key) !(DeviceId, int)`,
   `clone()`, `destroy()`
 - Persisted local-storage codecs: `encode_quality_into`/`decode_quality`,
-  `encode_sample_time_into`/`decode_sample_time` (preserving clock domain
-  separation across restart), `DeviceProfile.encode_persisted_into`/
-  `decode_persisted_device_profile`, `DeviceStatus.encode_persisted_into`/
-  `decode_persisted_device_status`
+  `encode_sample_time_into`/`decode_sample_time` (36-byte codec: v1 domain tag
+  `4` for low-bit `external_device` IDs below `1 << 62`, canonical v2 domain tag
+  `5` for high-bit `external_device` IDs and re-persisted rehydrated monotonic
+  domains; low-bit `external_device` IDs stay disjoint from rehydrated
+  `monotonic_local` (`1 << 62`) and `monotonic_manual` (`(1 << 63) | low62`),
+  while high-bit `external_device` IDs share bits `62..63` with rehydrated
+  monotonic domains, `monotonic_manual` IDs project modulo `2^62`, and wall
+  timestamps preserve exact UTC instant, offset, kind, and source with
+  `frac_digits` normalized to `0`),
+  `DeviceProfile.encode_persisted_into`/`decode_persisted_device_profile`,
+  `DeviceStatus.encode_persisted_into`/`decode_persisted_device_status`
 - `FirmwareVersion` (0-heap, composes `updates.SemVer` + `security_epoch`):
   `validate() !`, `compare_semver(other) int`, `compare_security_epoch(other) int`
 - `CapabilitySpec`: `validate() !`

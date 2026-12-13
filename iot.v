@@ -17,7 +17,23 @@ import security.updates
 import time
 
 // version is the current library release version matching v.mod.
-pub const version = '0.1.1'
+pub const version = '0.1.2'
+
+// persisted_monotonic_domain_mask reserves the top two bits (62..63) of
+// external_device clock IDs when rehydrating process-local monotonic SampleTime
+// domains across restarts:
+// - monotonic_local rehydrates into persisted_monotonic_local_clock_id (1 << 62)
+// - monotonic_manual(d) rehydrates into persisted_monotonic_manual_prefix | (d & ((1 << 62) - 1))
+// Callers mixing monotonic and external_device samples in the same store should
+// keep hardware clock IDs below 1 << 62 to avoid post-restart domain aliasing;
+// hardware clock IDs with bits 62..63 set (and re-persisted rehydrated monotonic
+// samples) are encoded under canonical versioned domain tag 5 so every valid
+// SampleTime survives close/reopen and re-persistence without err_corrupt.
+pub const persisted_monotonic_domain_mask = u64(3) << 62
+pub const persisted_monotonic_local_clock_id = u64(1) << 62
+pub const persisted_monotonic_manual_prefix = u64(1) << 63
+
+const persisted_dom_external_high_v2 = u8(5)
 
 // Local stable error codes for root module iot (140000..140099).
 pub const err_invalid_config = 140001
@@ -858,8 +874,14 @@ pub fn decode_quality(src []u8) !(quality.Quality, int) {
 }
 
 fn write_sample_time_at(st provenance.SampleTime, mut dst []u8, off int) {
-	dst[off] = u8(st.domain())
-	put_u64_le(mut dst, off + 1, st.domain_id())
+	dom := st.domain()
+	dom_id := st.domain_id()
+	if dom == .external_device && (dom_id & persisted_monotonic_domain_mask) != 0 {
+		dst[off] = persisted_dom_external_high_v2
+	} else {
+		dst[off] = u8(dom)
+	}
+	put_u64_le(mut dst, off + 1, dom_id)
 	mono := st.monotonic_ns() or { u64(0) }
 	put_u64_le(mut dst, off + 9, mono)
 	if w := st.wall() {
@@ -878,6 +900,9 @@ fn write_sample_time_at(st provenance.SampleTime, mut dst []u8, off int) {
 }
 
 // encode_sample_time_into writes a 36-byte binary representation of st into dst atomically.
+// Low-bit external_device clock IDs ((dom_id & persisted_monotonic_domain_mask) == 0) use v1
+// domain tag 4; high-bit external_device clock IDs (including re-persisted rehydrated monotonic
+// domains) use canonical v2 domain tag 5 so every valid SampleTime round-trips and re-persists.
 pub fn encode_sample_time_into(st provenance.SampleTime, mut dst []u8) !int {
 	if !st.is_valid() {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid sample time')
@@ -890,8 +915,10 @@ pub fn encode_sample_time_into(st provenance.SampleTime, mut dst []u8) !int {
 }
 
 // decode_sample_time decodes a 36-byte SampleTime from trusted local storage.
-// Process-local monotonic domains without an attached wall clock rehydrate into
-// external_device with a stable non-zero clock_id so cross-restart ordering stays explicit.
+// Process-local monotonic domains rehydrate into external_device with a stable
+// non-zero high-bit clock_id (persisted_monotonic_local_clock_id or
+// persisted_monotonic_manual_prefix | low62) so cross-restart ordering stays explicit;
+// re-persisting those timestamps uses canonical v2 domain tag 5 and decodes cleanly.
 pub fn decode_sample_time(src []u8) !(provenance.SampleTime, int) {
 	if src.len < 36 {
 		return errors.new_literal(err_invalid_input, .corrupt, 'truncated persisted sample time')
@@ -899,6 +926,9 @@ pub fn decode_sample_time(src []u8) !(provenance.SampleTime, int) {
 	dom_code := src[0]
 	dom_id := get_u64_le(src, 1)
 	mono := get_u64_le(src, 9)
+	if src[17] != u8(0) && src[17] != u8(1) {
+		return errors.new_literal(err_invalid_input, .corrupt, 'invalid persisted wall presence flag')
+	}
 	has_wall := src[17] == u8(1)
 	mut wall_ts := clock.Timestamp{}
 	if has_wall {
@@ -923,10 +953,16 @@ pub fn decode_sample_time(src []u8) !(provenance.SampleTime, int) {
 			errors.destroy_error(err)
 			return errors.new_literal(err_invalid_input, .corrupt, 'corrupt persisted wall timestamp')
 		}
+	} else {
+		for i := 18; i < 36; i++ {
+			if src[i] != 0 {
+				return errors.new_literal(err_invalid_input, .corrupt, 'non-zero wall bytes when has_wall is clear')
+			}
+		}
 	}
 	if dom_code == u8(provenance.ClockDomain.wall_utc) {
-		if !has_wall {
-			return errors.new_literal(err_invalid_input, .corrupt, 'wall_utc missing wall timestamp')
+		if dom_id != 0 || mono != 0 || !has_wall {
+			return errors.new_literal(err_invalid_input, .corrupt, 'wall_utc missing wall timestamp or non-zero domain_id')
 		}
 		st := provenance.from_wall(wall_ts) or {
 			errors.destroy_error(err)
@@ -935,7 +971,7 @@ pub fn decode_sample_time(src []u8) !(provenance.SampleTime, int) {
 		return st, 36
 	}
 	if dom_code == u8(provenance.ClockDomain.external_device) {
-		if dom_id == 0 || (dom_id & (u64(3) << 62)) != 0 {
+		if dom_id == 0 || (dom_id & persisted_monotonic_domain_mask) != 0 {
 			return errors.new_literal(err_invalid_input, .corrupt, 'invalid persisted external device clock_id')
 		}
 		if has_wall {
@@ -951,16 +987,46 @@ pub fn decode_sample_time(src []u8) !(provenance.SampleTime, int) {
 		}
 		return st, 36
 	}
-	if dom_code == u8(provenance.ClockDomain.monotonic_local)
-		|| dom_code == u8(provenance.ClockDomain.monotonic_manual) {
-		// Map non-portable process monotonic domains into a reserved high-bit
-		// namespace distinct from external_device clock IDs (top 2 bits clear)
-		// and distinct from each other.
-		reserved_id := if dom_code == u8(provenance.ClockDomain.monotonic_local) {
-			u64(1) << 62
-		} else {
-			(u64(1) << 63) | (dom_id & ((u64(1) << 62) - 1))
+	if dom_code == persisted_dom_external_high_v2 {
+		if (dom_id & persisted_monotonic_domain_mask) == 0 {
+			return errors.new_literal(err_invalid_input, .corrupt, 'non-canonical v2 external device clock_id')
 		}
+		if has_wall {
+			st := provenance.from_device_clock_with_wall(dom_id, mono, wall_ts) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_invalid_input, .corrupt, 'corrupt v2 device sample time')
+			}
+			return st, 36
+		}
+		st := provenance.from_device_clock(dom_id, mono) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .corrupt, 'corrupt v2 device sample time')
+		}
+		return st, 36
+	}
+	if dom_code == u8(provenance.ClockDomain.monotonic_local) {
+		if dom_id != 0 {
+			return errors.new_literal(err_invalid_input, .corrupt, 'corrupt monotonic_local domain_id')
+		}
+		if has_wall {
+			st := provenance.from_device_clock_with_wall(persisted_monotonic_local_clock_id,
+				mono, wall_ts) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_invalid_input, .corrupt, 'corrupt monotonic sample time')
+			}
+			return st, 36
+		}
+		st := provenance.from_device_clock(persisted_monotonic_local_clock_id, mono) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_invalid_input, .corrupt, 'corrupt monotonic sample time')
+		}
+		return st, 36
+	}
+	if dom_code == u8(provenance.ClockDomain.monotonic_manual) {
+		if dom_id == 0 {
+			return errors.new_literal(err_invalid_input, .corrupt, 'corrupt monotonic_manual domain_id')
+		}
+		reserved_id := persisted_monotonic_manual_prefix | (dom_id & ((u64(1) << 62) - 1))
 		if has_wall {
 			st := provenance.from_device_clock_with_wall(reserved_id, mono, wall_ts) or {
 				errors.destroy_error(err)

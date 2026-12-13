@@ -40,13 +40,23 @@ and loss policy (`OverflowPolicy`), bounded deduplication, atomic versioned
   non-terminal entry and increments `SpoolStats.dropped_count` honestly
   (`is_lossless_under_drop_oldest() == false`).
 - **Attempt-generation & ack vs retry separation:** `attempts` increments
-  exactly once per `mark_inflight` claim alongside a fresh monotonic
-  `attempt_id`; stale completions fail closed with `err_stale_attempt`
-  (`140713`). `record_retry` moves exhausted entries (`attempts >= max_retries`)
-  to `.dead_letter` (inspectable via `dead_letter()`); retries never masquerade
-  as `.acked`.
+  exactly once per durable `mark_inflight` claim (including claims interrupted by
+  a crash before `ack`/`record_retry`) alongside a fresh monotonic `attempt_id`;
+  stale completions fail closed with `err_stale_attempt` (`140713`).
+  `record_retry` moves exhausted entries (`attempts >= max_retries`) to
+  `.dead_letter` (inspectable via `dead_letter()`); retries never masquerade as
+  `.acked`.
 - **Atomic checkpoint & crash recovery:** `Checkpoint` carries a verified CRC32C
   bound to `journal_id` and advances strictly monotonically across contiguous
   terminal entries. Reopening a file-backed `Spool` restores payloads,
   `SampleTime`/`Quality`, dedup keys, and recovers previously `.inflight`
-  entries deterministically to `.retry_scheduled`.
+  entries deterministically to `.retry_scheduled` (even when
+  `attempts >= max_retries`, because an interrupted dispatch has unknown
+  delivery outcome; a post-recovery `ack` commits normally, whereas a
+  post-recovery `record_retry` transitions immediately to `.dead_letter`; if
+  `attempts` already saturated `max_u32`, recovery transitions the entry to
+  `.dead_letter` so checkpoint progression never stalls). Note that persisted
+  `SampleTime` values follow the `iot.encode_sample_time_into`/
+  `decode_sample_time` namespace boundaries (keep hardware `external_device`
+  clock IDs below `1 << 62` when mixing with process-local monotonic samples in
+  the same spool).
