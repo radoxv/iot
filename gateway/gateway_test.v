@@ -11,6 +11,7 @@ import security
 import security.capabilities
 import security.identity
 import security.primitives
+import sync
 import time
 
 struct TestAdapterState {
@@ -805,4 +806,467 @@ fn test_per_tenant_route_id_independence() ! {
 
 	gw.remove_route(actor_b, tok_b, 'telemetry')!
 	assert gw.route_count() == 0
+}
+
+struct GwTsanGate {
+mut:
+	mtx         sync.Mutex
+	ready       int
+	go          bool
+	stop        bool
+	progress    int
+	closed_seen int
+	failed      bool
+}
+
+fn (mut g GwTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g GwTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g GwTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g GwTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g GwTsanGate) mark_closed_seen() {
+	g.mtx.lock()
+	g.closed_seen++
+	g.mtx.unlock()
+}
+
+fn (mut g GwTsanGate) wait_closed_seen(timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.closed_seen > 0 {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g GwTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g GwTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g GwTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct SyncAdapterState {
+mut:
+	mtx   sync.Mutex
+	calls int
+}
+
+fn (mut s SyncAdapterState) call_count() int {
+	s.mtx.lock()
+	c := s.calls
+	s.mtx.unlock()
+	return c
+}
+
+fn sync_adapter_normalize(self voidptr, raw &IngressEnvelope, max_payload_bytes int) !NormalizedPayload {
+	mut st := unsafe { &SyncAdapterState(self) }
+	st.mtx.lock()
+	st.calls++
+	st.mtx.unlock()
+	if raw.payload.len > max_payload_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'payload too large')
+	}
+	return new_normalized_payload(raw.topic, raw.payload, raw.observed_at, raw.quality)
+}
+
+struct GwIngestWorkerArgs {
+mut:
+	gate           &GwTsanGate
+	gw             &Gateway
+	dev_id         &iot.DeviceId
+	topic          string
+	obs_at         provenance.SampleTime
+	iters          int
+	sent           int
+	unexpected_err int
+}
+
+fn gw_ingest_worker(args &GwIngestWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut pay := [u8(`t`), `s`, `a`, `n`]
+	defer {
+		unsafe { pay.free() }
+	}
+	env := IngressEnvelope{
+		device_id:   *a.dev_id
+		protocol:    'mqtt'
+		topic:       a.topic
+		payload:     pay
+		observed_at: a.obs_at
+		quality:     quality.valid()
+	}
+	a.gate.mark_ready_and_wait()
+	for i := 0; i < a.iters; i++ {
+		if out := a.gw.ingest(mut ctx, &env) {
+			if out == .routed || out == .routed_evicted_oldest {
+				a.sent++
+			}
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+	}
+}
+
+struct GwRecvWorkerArgs {
+mut:
+	gate           &GwTsanGate
+	gw             &Gateway
+	received       int
+	polls          int
+	saw_closed     bool
+	unexpected_err int
+}
+
+fn gw_recv_worker(args &GwRecvWorkerArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		if mut msg, ok := a.gw.try_receive() {
+			if ok {
+				msg.destroy()
+				a.received++
+				a.gate.mark_progress()
+			}
+			a.polls++
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+			} else {
+				a.unexpected_err = code
+				a.gate.mark_failed()
+				return
+			}
+		}
+		_ = a.gw.stats()
+	}
+}
+
+struct GwRouteWorkerArgs {
+mut:
+	gate           &GwTsanGate
+	gw             &Gateway
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	schemes        []string
+	iters          int
+	cycles         int
+	unexpected_err int
+}
+
+fn gw_route_worker(args &GwRouteWorkerArgs) {
+	mut a := unsafe { args }
+	spec := RouteSpec{
+		route_id:        'aux-route'
+		tenant_id:       'tenant-acme'
+		topic_prefix:    'aux/'
+		protocol:        'mqtt'
+		destination_uri: 'mqtts://aux.acme.test:8883/v1'
+		allowed_schemes: a.schemes
+		policy:          RoutePolicy{
+			identity_policy:   .authenticated_only
+			min_usability:     .allow_degraded
+			max_payload_bytes: 64
+		}
+	}
+	a.gate.mark_ready_and_wait()
+	for i := 0; i < a.iters; i++ {
+		a.gw.add_route(a.actor, a.tok, spec) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		_ = a.gw.route_count()
+		a.gw.remove_route(a.actor, a.tok, 'aux-route') or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		a.cycles++
+	}
+}
+
+fn test_concurrent_gateway_ingest_receive_routes_and_stats_tsan() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	clk := observe.manual_clock_ref(mc)!
+	mut cap_reg := make_test_cap_reg(clk)!
+	defer {
+		cap_reg.destroy()
+	}
+	// Allocate callback backing fixture before Gateway so LIFO teardown destroys Gateway first.
+	mut adapter_st := &SyncAdapterState{}
+	adapter_st.mtx.init()
+	defer {
+		adapter_st.mtx.destroy()
+		unsafe { free(adapter_st) }
+	}
+	gw_val := new_gateway(GatewayConfig{
+		gateway_id:        'gw-tsan'
+		max_routes:        8
+		max_adapters:      2
+		max_inflight:      6
+		max_payload_bytes: 64
+		backpressure:      .drop_oldest
+	}, mut cap_reg)!
+	mut gw := &Gateway{}
+	unsafe {
+		*gw = gw_val
+	}
+	defer {
+		gw.destroy()
+		unsafe { free(gw) }
+	}
+
+	gw.register_adapter(ProtocolAdapterRef{
+		self:         voidptr(adapter_st)
+		name:         'sync-mqtt'
+		protocol:     'mqtt'
+		normalize_fn: sync_adapter_normalize
+	})!
+
+	mut actor := make_test_principal('tenant-acme', 'gw-op')!
+	defer {
+		actor.destroy()
+	}
+	tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/iot/gateway/tenant-acme'
+		tenant_id:       'tenant-acme'
+		rights:          right_write
+		expires_at_unix: 1700003600
+	})!
+	mut schemes := make_schemes()
+	defer {
+		unsafe { schemes.free() }
+	}
+	gw.add_route(actor, tok, RouteSpec{
+		route_id:        'r-sensors'
+		tenant_id:       'tenant-acme'
+		topic_prefix:    'sensors/'
+		protocol:        'mqtt'
+		destination_uri: 'mqtts://broker.acme.test:8883/v1'
+		allowed_schemes: schemes
+		policy:          RoutePolicy{
+			identity_policy:   .authenticated_only
+			min_usability:     .allow_degraded
+			max_payload_bytes: 64
+		}
+	})!
+
+	mut id1 := identity.Identity{}
+	make_test_identity_into('tenant-acme', 'dev-gw-1', mut id1)!
+	mut dev1 := iot.device_id_from_identity(&id1)!
+	id1.destroy()
+	defer {
+		dev1.destroy()
+	}
+	mut id2 := identity.Identity{}
+	make_test_identity_into('tenant-acme', 'dev-gw-2', mut id2)!
+	mut dev2 := iot.device_id_from_identity(&id2)!
+	id2.destroy()
+	defer {
+		dev2.destroy()
+	}
+
+	mut gate := &GwTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w_p1 := &GwIngestWorkerArgs{
+		gate:   gate
+		gw:     gw
+		dev_id: &dev1
+		topic:  'sensors/p1'
+		obs_at: t0
+		iters:  25
+	}
+	mut w_p2 := &GwIngestWorkerArgs{
+		gate:   gate
+		gw:     gw
+		dev_id: &dev2
+		topic:  'sensors/p2'
+		obs_at: t0
+		iters:  25
+	}
+	mut w_cons := &GwRecvWorkerArgs{
+		gate: gate
+		gw:   gw
+	}
+	mut w_route := &GwRouteWorkerArgs{
+		gate:    gate
+		gw:      gw
+		actor:   actor
+		tok:     tok
+		schemes: schemes
+		iters:   12
+	}
+	defer {
+		unsafe {
+			free(w_p1)
+			free(w_p2)
+			free(w_cons)
+			free(w_route)
+		}
+	}
+
+	mut p1_joined := false
+	mut p2_joined := false
+	mut route_joined := false
+	mut cons_joined := false
+	t_p1 := spawn gw_ingest_worker(w_p1)
+	t_p2 := spawn gw_ingest_worker(w_p2)
+	t_route := spawn gw_route_worker(w_route)
+	t_cons := spawn gw_recv_worker(w_cons)
+	defer {
+		gate.signal_stop()
+		if !p1_joined {
+			t_p1.wait()
+		}
+		if !p2_joined {
+			t_p2.wait()
+		}
+		if !route_joined {
+			t_route.wait()
+		}
+		if !cons_joined {
+			t_cons.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(4, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'gateway tsan workers failed to become ready')
+	}
+	// Concurrently register a second protocol adapter while ingest/route workers contend on st.mtx.
+	gw.register_adapter(ProtocolAdapterRef{
+		self:         voidptr(adapter_st)
+		name:         'sync-coap'
+		protocol:     'coap'
+		normalize_fn: sync_adapter_normalize
+	})!
+	t_p1.wait()
+	p1_joined = true
+	t_p2.wait()
+	p2_joined = true
+	t_route.wait()
+	route_joined = true
+
+	// Require at least one non-empty message receipt before closing.
+	recv_ack := gate.wait_progress(1, 5 * time.second)
+	st := gw.stats()
+
+	gw.close()
+	closed_ack := gate.wait_closed_seen(5 * time.second)
+	gate.signal_stop()
+	t_cons.wait()
+	cons_joined = true
+
+	assert recv_ack
+	assert closed_ack
+	assert st.accepted == 50
+	assert st.rejected_unauthorized == 0
+	assert st.rejected_quality == 0
+	assert adapter_st.call_count() == 50
+	assert w_p1.unexpected_err == 0
+	assert w_p1.sent == 25
+	assert w_p2.unexpected_err == 0
+	assert w_p2.sent == 25
+	assert w_route.unexpected_err == 0
+	assert w_route.cycles == 12
+	assert w_cons.unexpected_err == 0
+	assert w_cons.received > 0
+	assert w_cons.polls > 0
+	assert w_cons.saw_closed
+	assert gw.route_count() == 1
 }

@@ -11,6 +11,7 @@ import security.capabilities
 import security.identity
 import security.primitives
 import security.secrets
+import sync
 import time
 
 struct TestProviderCtx {
@@ -978,4 +979,526 @@ fn test_provider_callbacks_do_not_deadlock_on_provisioner_queries() ! {
 	assert rctx.mint_audit_len == 1
 
 	env.destroy()
+}
+
+struct ProvTsanGate {
+mut:
+	mtx         sync.Mutex
+	ready       int
+	go          bool
+	stop        bool
+	progress    int
+	closed_seen int
+	failed      bool
+}
+
+fn (mut g ProvTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g ProvTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g ProvTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g ProvTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || g.stop || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g ProvTsanGate) mark_closed_seen() {
+	g.mtx.lock()
+	g.closed_seen++
+	g.mtx.unlock()
+}
+
+fn (mut g ProvTsanGate) wait_closed_seen(timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.closed_seen > 0 {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g ProvTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g ProvTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g ProvTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct SyncProvProviderCtx {
+mut:
+	mtx          sync.Mutex
+	verify_calls int
+	mint_calls   int
+	secret_byte  u8
+}
+
+fn sync_prov_verify(self voidptr, mut _ctx bctx.Context, tenant_id string, device_key string, _ev []u8) !VerifiedBootstrap {
+	mut c := unsafe { &SyncProvProviderCtx(self) }
+	c.mtx.lock()
+	c.verify_calls++
+	c.mtx.unlock()
+	mut ident := make_test_identity(tenant_id, device_key)!
+	mut ok := false
+	defer {
+		if !ok {
+			ident.destroy()
+		}
+	}
+	vb := new_verified_bootstrap(ident, false, attestation.AttestationResult{})!
+	ok = true
+	return vb
+}
+
+fn sync_prov_mint(self voidptr, mut _ctx bctx.Context, _tenant_id string, _device_key string, version u64, mut dst []u8) !int {
+	mut c := unsafe { &SyncProvProviderCtx(self) }
+	c.mtx.lock()
+	c.mint_calls++
+	base := c.secret_byte
+	c.mtx.unlock()
+	if dst.len < 16 {
+		return error('dst too small')
+	}
+	for i := 0; i < 16; i++ {
+		dst[i] = u8(base + u8(version) + u8(i))
+	}
+	return 16
+}
+
+struct ProvEnrollWorkerArgs {
+mut:
+	gate           &ProvTsanGate
+	prov           &Provisioner
+	actor          security.Principal
+	cap_rw         capabilities.CapabilityToken
+	dev_keys       []string
+	idem_keys      []string
+	enrolled       int
+	shared_replay  bool
+	unexpected_err int
+}
+
+fn prov_enroll_worker(args &ProvEnrollWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut ev := []u8{len: 8, cap: 8, init: u8(0x5a)}
+	defer {
+		unsafe { ev.free() }
+	}
+	a.gate.mark_ready_and_wait()
+	// Race on shared idempotency key first so both workers contend directly.
+	mut shared_res := a.prov.enroll(mut ctx, a.actor, a.cap_rw, EnrollmentRequest{
+		device_key:           'dev-shared'
+		idempotency_key:      'idem-shared'
+		attestation_evidence: ev
+		ttl_sec:              300
+	}) or {
+		a.unexpected_err = errors.code_of(err)
+		errors.destroy_error(err)
+		return
+	}
+	a.shared_replay = shared_res.idempotent_replay()
+	shared_res.destroy()
+
+	for i := 0; i < a.dev_keys.len; i++ {
+		if i == 2 {
+			if !a.gate.wait_progress(1, 5 * time.second) {
+				a.unexpected_err = -10
+				a.gate.mark_failed()
+				return
+			}
+		}
+		mut res := a.prov.enroll(mut ctx, a.actor, a.cap_rw, EnrollmentRequest{
+			device_key:           a.dev_keys[i]
+			idempotency_key:      a.idem_keys[i]
+			attestation_evidence: ev
+			ttl_sec:              300
+		}) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		res.destroy()
+		a.enrolled++
+	}
+}
+
+struct ProvRotateVerifyWorkerArgs {
+mut:
+	gate           &ProvTsanGate
+	prov           &Provisioner
+	actor          security.Principal
+	cap_rw         capabilities.CapabilityToken
+	cap_ro         capabilities.CapabilityToken
+	secret_byte    u8
+	rotations_done int
+	verified_cnt   int
+	unexpected_err int
+}
+
+fn prov_rotate_verify_worker(args &ProvRotateVerifyWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut presented := []u8{len: 16, cap: 16}
+	unsafe { presented.flags.set(.noslices) }
+	defer {
+		unsafe { presented.free() }
+	}
+	a.gate.mark_ready_and_wait()
+	for r := 0; r < 3; r++ {
+		mut rot := a.prov.rotate(mut ctx, a.actor, a.cap_rw, 'dev-rot', 300) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		mut cred := rot.credential_clone()
+		ver := cred.version()
+		cred.destroy()
+		rot.destroy()
+		a.rotations_done++
+
+		for i := 0; i < 16; i++ {
+			presented[i] = u8(a.secret_byte + u8(ver) + u8(i))
+		}
+		if matched := a.prov.verify_credential(&ctx, a.actor, a.cap_ro, 'dev-rot', presented) {
+			if !matched {
+				a.unexpected_err = -1
+				return
+			}
+			a.verified_cnt++
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		if active := a.prov.has_active_enrollment('tenant-acme', 'dev-rot') {
+			if !active {
+				a.unexpected_err = -2
+				return
+			}
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		if ver_active := a.prov.is_credential_version_active('tenant-acme', 'dev-rot',
+			ver)
+		{
+			if !ver_active {
+				a.unexpected_err = -3
+				return
+			}
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		mut st := a.prov.status(&ctx, a.actor, a.cap_ro, 'dev-rot') or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		st.destroy()
+	}
+}
+
+struct ProvAuditWorkerArgs {
+mut:
+	gate           &ProvTsanGate
+	prov           &Provisioner
+	polls          int
+	saw_closed     bool
+	unexpected_err int
+}
+
+fn prov_audit_worker(args &ProvAuditWorkerArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		n := a.prov.audit_len()
+		_ = a.prov.audit_head_digest()
+		a.prov.verify_audit_chain() or {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		if n > 0 {
+			if mut entry := a.prov.audit_entry_at(0) {
+				entry.destroy()
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				if code == err_closed {
+					a.saw_closed = true
+					a.gate.mark_closed_seen()
+					continue
+				}
+				a.unexpected_err = code
+				a.gate.mark_failed()
+				return
+			}
+		}
+		a.polls++
+		a.gate.mark_progress()
+	}
+}
+
+fn test_concurrent_provision_enroll_rotate_verify_and_audit_tsan() ! {
+	// Allocate callback backing fixture before TestEnv so LIFO teardown destroys Provisioner first.
+	mut sctx := &SyncProvProviderCtx{
+		secret_byte: 0x30
+	}
+	sctx.mtx.init()
+	defer {
+		sctx.mtx.destroy()
+		unsafe { free(sctx) }
+	}
+	mut env := make_test_env('tenant-acme')!
+	defer {
+		env.destroy()
+	}
+	clk := observe.manual_clock_ref(env.mc)!
+	red_ref := env.red.ref()!
+	cfg := ProvisionerConfig{
+		tenant_id:            'tenant-acme'
+		bootstrap_mode:       .preshared_token_provider
+		max_enrollments:      32
+		max_idempotency_keys: 32
+		max_credential_bytes: 64
+		max_evidence_bytes:   64
+		max_ttl_sec:          3600
+		clock:                clk
+		secret_store:         secrets.SecretStoreConfig{
+			max_secrets:             32
+			max_versions_per_secret: 8
+			max_secret_bytes:        64
+			rollback_policy:         .forbid_rollback
+			allowed_tenant:          'tenant-acme'
+			clock:                   clk
+			redactor:                red_ref
+		}
+		audit_log:            security.AuditConfig{
+			max_entries:          64
+			max_identifier_bytes: 128
+			max_detail_bytes:     256
+			redactor:             red_ref
+			clock:                clk
+		}
+	}
+	env.prov = new_provisioner(cfg, TrustProviderRef{
+		self:      voidptr(sctx)
+		name:      'sync-prov'
+		verify_fn: sync_prov_verify
+		mint_fn:   sync_prov_mint
+	}, mut env.cap_reg)!
+
+	mut init_ev := []u8{len: 8, cap: 8, init: u8(0x22)}
+	defer {
+		unsafe { init_ev.free() }
+	}
+	mut init_res := env.prov.enroll(mut env.ctx, env.actor, env.cap_rw, EnrollmentRequest{
+		device_key:           'dev-rot'
+		idempotency_key:      'idem-rot-0'
+		attestation_evidence: init_ev
+		ttl_sec:              300
+	})!
+	init_res.destroy()
+
+	dkeys1 := ['dev-w1-0', 'dev-w1-1', 'dev-w1-2', 'dev-w1-3', 'dev-w1-4']
+	ikeys1 := ['idem-w1-0', 'idem-w1-1', 'idem-w1-2', 'idem-w1-3', 'idem-w1-4']
+	dkeys2 := ['dev-w2-0', 'dev-w2-1', 'dev-w2-2', 'dev-w2-3', 'dev-w2-4']
+	ikeys2 := ['idem-w2-0', 'idem-w2-1', 'idem-w2-2', 'idem-w2-3', 'idem-w2-4']
+	defer {
+		unsafe {
+			(&array(&dkeys1)).free()
+			(&array(&ikeys1)).free()
+			(&array(&dkeys2)).free()
+			(&array(&ikeys2)).free()
+		}
+	}
+
+	mut gate := &ProvTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w_e1 := &ProvEnrollWorkerArgs{
+		gate:      gate
+		prov:      &env.prov
+		actor:     env.actor
+		cap_rw:    env.cap_rw
+		dev_keys:  dkeys1
+		idem_keys: ikeys1
+	}
+	mut w_e2 := &ProvEnrollWorkerArgs{
+		gate:      gate
+		prov:      &env.prov
+		actor:     env.actor
+		cap_rw:    env.cap_rw
+		dev_keys:  dkeys2
+		idem_keys: ikeys2
+	}
+	mut w_rv := &ProvRotateVerifyWorkerArgs{
+		gate:        gate
+		prov:        &env.prov
+		actor:       env.actor
+		cap_rw:      env.cap_rw
+		cap_ro:      env.cap_ro
+		secret_byte: 0x30
+	}
+	mut w_aud := &ProvAuditWorkerArgs{
+		gate: gate
+		prov: &env.prov
+	}
+	defer {
+		unsafe {
+			free(w_e1)
+			free(w_e2)
+			free(w_rv)
+			free(w_aud)
+		}
+	}
+
+	mut e1_joined := false
+	mut e2_joined := false
+	mut rv_joined := false
+	mut aud_joined := false
+	t_e1 := spawn prov_enroll_worker(w_e1)
+	t_e2 := spawn prov_enroll_worker(w_e2)
+	t_rv := spawn prov_rotate_verify_worker(w_rv)
+	t_aud := spawn prov_audit_worker(w_aud)
+	defer {
+		gate.signal_stop()
+		if !e1_joined {
+			t_e1.wait()
+		}
+		if !e2_joined {
+			t_e2.wait()
+		}
+		if !rv_joined {
+			t_rv.wait()
+		}
+		if !aud_joined {
+			t_aud.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(4, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'provision tsan workers failed to become ready')
+	}
+	t_e1.wait()
+	e1_joined = true
+	t_e2.wait()
+	e2_joined = true
+	t_rv.wait()
+	rv_joined = true
+
+	prog_ack := gate.wait_progress(1, 5 * time.second)
+	_ = env.prov.revoke(mut env.ctx, env.actor, env.cap_rw, 'dev-rot', 'post-tsan-revoke')!
+	env.prov.verify_audit_chain()!
+	aud_len := env.prov.audit_len()
+
+	env.prov.close()
+	closed_ack := gate.wait_closed_seen(5 * time.second)
+	gate.signal_stop()
+	t_aud.wait()
+	aud_joined = true
+
+	assert prog_ack
+	assert closed_ack
+	assert w_e1.unexpected_err == 0
+	assert w_e1.enrolled == 5
+	assert w_e2.unexpected_err == 0
+	assert w_e2.enrolled == 5
+	assert w_e1.shared_replay != w_e2.shared_replay
+	assert w_rv.unexpected_err == 0
+	assert w_rv.rotations_done == 3
+	assert w_rv.verified_cnt == 3
+	assert aud_len == 16
+	assert w_aud.unexpected_err == 0
+	assert w_aud.polls > 0
+	assert w_aud.saw_closed
 }

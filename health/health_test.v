@@ -9,6 +9,7 @@ import observe
 import security
 import security.identity
 import security.primitives
+import sync
 import time
 
 fn make_test_identity(tenant_id string, device_key string) !identity.Identity {
@@ -834,4 +835,422 @@ fn test_all_retained_fields_redacted_and_status_revision_monotonicity() ! {
 		free(mon)
 		free(red)
 	}
+}
+
+struct HealthTsanGate {
+mut:
+	mtx      sync.Mutex
+	ready    int
+	go       bool
+	stop     bool
+	progress int
+	failed   bool
+}
+
+fn (mut g HealthTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g HealthTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g HealthTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g HealthTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || g.stop || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g HealthTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g HealthTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g HealthTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct HealthStatusDiagWorkerArgs {
+mut:
+	gate           &HealthTsanGate
+	mon            &HealthMonitor
+	dev1           &iot.DeviceId
+	dev2           &iot.DeviceId
+	now            provenance.SampleTime
+	iters          int
+	redacted_cnt   int
+	unexpected_err int
+}
+
+fn health_status_diag_worker(args &HealthStatusDiagWorkerArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	for i := 0; i < a.iters; i++ {
+		if i == a.iters / 2 {
+			if !a.gate.wait_progress(1, 5 * time.second) {
+				a.unexpected_err = -10
+				a.gate.mark_failed()
+				return
+			}
+		}
+		st := iot.new_device_status(iot.DeviceStatusConfig{
+			connectivity:    .online
+			quality:         quality.valid()
+			observed_at:     a.now
+			max_age:         60 * time.second
+			status_revision: u64(i + 1)
+		}) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		a.mon.record_status(a.dev1, st) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		target := if i % 2 == 0 { a.dev1 } else { a.dev2 }
+		if was_red := a.mon.record_diagnostic(target, DiagnosticInput{
+			code:        'SENSOR_WARN'
+			source_id:   'edge-agent'
+			severity:    .warning
+			detail:      'auth failed for tok_secret_123'
+			observed_at: a.now
+			quality:     quality.valid()
+		}) {
+			if was_red {
+				a.redacted_cnt++
+			}
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+	}
+}
+
+struct HealthMaintDiagWorkerArgs {
+mut:
+	gate           &HealthTsanGate
+	mon            &HealthMonitor
+	dev1           &iot.DeviceId
+	dev2           &iot.DeviceId
+	dev3           &iot.DeviceId
+	actor          security.Principal
+	now            provenance.SampleTime
+	iters          int
+	redacted_cnt   int
+	unexpected_err int
+}
+
+fn health_maint_diag_worker(args &HealthMaintDiagWorkerArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	for i := 0; i < a.iters; i++ {
+		target := if i % 2 == 0 { a.dev2 } else { a.dev1 }
+		if was_red := a.mon.record_maintenance(target, MaintenanceEventInput{
+			kind:              .inspection
+			actor:             a.actor
+			provenance_source: 'field-ops'
+			note:              'replaced module Bearer secret-99'
+			occurred_at:       a.now
+		}) {
+			if was_red {
+				a.redacted_cnt++
+			}
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		if _ := a.mon.record_diagnostic(a.dev2, DiagnosticInput{
+			code:        'THERMAL_INFO'
+			source_id:   'thermal-probe'
+			severity:    .info
+			detail:      'nominal temperature'
+			observed_at: a.now
+			quality:     quality.valid()
+		}) {
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		if _ := a.mon.record_diagnostic(a.dev3, DiagnosticInput{
+			code:        'TEMP_DEV'
+			source_id:   'probe'
+			severity:    .info
+			detail:      'transient'
+			observed_at: a.now
+			quality:     quality.valid()
+		}) {
+		} else {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+		a.mon.remove_device(a.dev3) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			return
+		}
+	}
+}
+
+struct HealthReaderWorkerArgs {
+mut:
+	gate           &HealthTsanGate
+	mon            &HealthMonitor
+	dev1           &iot.DeviceId
+	dev2           &iot.DeviceId
+	now            provenance.SampleTime
+	polls          int
+	unexpected_err int
+}
+
+fn health_reader_worker(args &HealthReaderWorkerArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		_ = a.mon.evaluate(a.dev1, a.now) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		mut rep1 := a.mon.report(a.dev1, a.now) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		if rep1.diagnostic_count() > 4 || rep1.maintenance_count() > 4 {
+			rep1.destroy()
+			a.unexpected_err = -1
+			a.gate.mark_failed()
+			return
+		}
+		rep1.destroy()
+		mut rep2 := a.mon.report(a.dev2, a.now) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		if rep2.diagnostic_count() > 4 || rep2.maintenance_count() > 4 {
+			rep2.destroy()
+			a.unexpected_err = -2
+			a.gate.mark_failed()
+			return
+		}
+		rep2.destroy()
+		a.polls++
+		a.gate.mark_progress()
+	}
+}
+
+fn test_concurrent_health_monitor_updates_and_reports_tsan() ! {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	now := provenance.from_instant(mc.monotonic_now()!)!
+
+	mon_val := new_health_monitor(HealthConfig{
+		tenant_id:                  'tenant-acme'
+		max_devices:                8
+		max_diagnostics_per_device: 4
+		max_maintenance_events:     4
+		max_identifier_bytes:       64
+		max_detail_bytes:           128
+		overflow:                   .drop_oldest
+		redactor:                   red_ref
+	})!
+	mut mon := &HealthMonitor{}
+	unsafe {
+		*mon = mon_val
+	}
+	defer {
+		mon.destroy()
+		unsafe { free(mon) }
+	}
+
+	mut dev1 := make_auth_device_id('tenant-acme', 'dev-h-1')!
+	defer {
+		dev1.destroy()
+	}
+	mut dev2 := make_auth_device_id('tenant-acme', 'dev-h-2')!
+	defer {
+		dev2.destroy()
+	}
+	mut dev3 := make_auth_device_id('tenant-acme', 'dev-h-3')!
+	defer {
+		dev3.destroy()
+	}
+	mut roles := []string{cap: 1}
+	unsafe { roles.flags.set(.noslices) }
+	roles << 'tech'.clone()
+	defer {
+		unsafe { roles.free() }
+	}
+	mut actor := security.new_owned_principal('tech-1', 'idp.acme.test', 'tenant-acme',
+		roles)!
+	defer {
+		actor.destroy()
+	}
+
+	mut gate := &HealthTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w1 := &HealthStatusDiagWorkerArgs{
+		gate:  gate
+		mon:   mon
+		dev1:  &dev1
+		dev2:  &dev2
+		now:   now
+		iters: 20
+	}
+	mut w2 := &HealthMaintDiagWorkerArgs{
+		gate:  gate
+		mon:   mon
+		dev1:  &dev1
+		dev2:  &dev2
+		dev3:  &dev3
+		actor: actor
+		now:   now
+		iters: 20
+	}
+	mut wr := &HealthReaderWorkerArgs{
+		gate: gate
+		mon:  mon
+		dev1: &dev1
+		dev2: &dev2
+		now:  now
+	}
+	defer {
+		unsafe {
+			free(w1)
+			free(w2)
+			free(wr)
+		}
+	}
+
+	mut w1_joined := false
+	mut w2_joined := false
+	mut wr_joined := false
+	t1 := spawn health_status_diag_worker(w1)
+	t2 := spawn health_maint_diag_worker(w2)
+	tr := spawn health_reader_worker(wr)
+	defer {
+		gate.signal_stop()
+		if !w1_joined {
+			t1.wait()
+		}
+		if !w2_joined {
+			t2.wait()
+		}
+		if !wr_joined {
+			tr.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(3, 5 * time.second) {
+		return errors.new_literal(err_invalid_input, .timeout, 'health tsan workers failed to become ready')
+	}
+	t1.wait()
+	w1_joined = true
+	t2.wait()
+	w2_joined = true
+	prog_ack := gate.wait_progress(1, 5 * time.second)
+	gate.signal_stop()
+	tr.wait()
+	wr_joined = true
+
+	assert prog_ack
+	assert w1.unexpected_err == 0
+	assert w1.redacted_cnt == 20
+	assert w2.unexpected_err == 0
+	assert w2.redacted_cnt == 20
+	assert wr.unexpected_err == 0
+	assert wr.polls > 0
+
+	mut final_rep := mon.report(&dev1, now)!
+	defer {
+		final_rep.destroy()
+	}
+	assert final_rep.diagnostic_count() == 4
+	assert final_rep.maintenance_count() == 4
+	mut d0 := final_rep.diagnostic_at(0)!
+	defer {
+		d0.destroy()
+	}
+	assert d0.was_redacted()
+	assert !d0.detail().contains('tok_secret')
 }

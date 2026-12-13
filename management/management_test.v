@@ -17,6 +17,7 @@ import security.identity
 import security.primitives
 import security.secrets
 import security.updates
+import sync
 import syncdata.clock as sclock
 import time
 
@@ -1044,4 +1045,398 @@ fn test_sync_utf8_validation_and_rejections() ! {
 		unsafe { (&array(&u6)).free() }
 	}
 	check_sync_rejected(mut client, mut h, &dev_id, obj, mut tw, src, 'bad_u', u6, .string_val)!
+}
+
+struct MgmtTsanGate {
+mut:
+	mtx         sync.Mutex
+	ready       int
+	go          bool
+	stop        bool
+	progress    int
+	closed_seen int
+	failed      bool
+}
+
+fn (mut g MgmtTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g MgmtTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g MgmtTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g MgmtTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || g.stop || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g MgmtTsanGate) mark_closed_seen() {
+	g.mtx.lock()
+	g.closed_seen++
+	g.mtx.unlock()
+}
+
+fn (mut g MgmtTsanGate) wait_closed_seen(timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.closed_seen > 0 {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g MgmtTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g MgmtTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g MgmtTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct SyncMgmtProvider {
+mut:
+	mtx     sync.Mutex
+	calls   int
+	obs_at  provenance.SampleTime
+	payload []u8
+}
+
+fn (mut p SyncMgmtProvider) call_count() int {
+	p.mtx.lock()
+	c := p.calls
+	p.mtx.unlock()
+	return c
+}
+
+fn sync_mgmt_execute_fn(self voidptr, mut _ctx bctx.Context, _dev &iot.DeviceId, _obj ObjectRef, _op ManagementOp, _write_payload []u8) !ProviderResponse {
+	mut m := unsafe { &SyncMgmtProvider(self) }
+	m.mtx.lock()
+	m.calls++
+	obs := m.obs_at
+	pay := m.payload
+	m.mtx.unlock()
+	return new_provider_response(.ok, pay, obs, quality.valid(), 0)
+}
+
+struct MgmtOpWorkerArgs {
+mut:
+	gate           &MgmtTsanGate
+	client         &ManagementClient
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	dev_id         &iot.DeviceId
+	obj            ObjectRef
+	now            provenance.SampleTime
+	do_write_exec  bool
+	iters          int
+	ok_calls       int
+	unexpected_err int
+}
+
+fn mgmt_op_worker(args &MgmtOpWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut body := [u8(`2`), `5`]
+	defer {
+		unsafe { body.free() }
+	}
+	a.gate.mark_ready_and_wait()
+	for i := 0; i < a.iters; i++ {
+		if i == a.iters / 2 {
+			if !a.gate.wait_progress(1, 5 * time.second) {
+				a.unexpected_err = -10
+				a.gate.mark_failed()
+				return
+			}
+		}
+		if !a.do_write_exec {
+			mut rep := a.client.read(mut ctx, a.actor, a.tok, a.dev_id, a.obj, a.now) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			if rep.status() != .ok {
+				rep.destroy()
+				a.unexpected_err = -1
+				a.gate.mark_failed()
+				return
+			}
+			rep.destroy()
+			a.ok_calls++
+		} else if i % 2 == 0 {
+			mut rep := a.client.write(mut ctx, a.actor, a.tok, a.dev_id, a.obj, body,
+				a.now) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			rep.destroy()
+			a.ok_calls++
+		} else {
+			mut rep := a.client.execute(mut ctx, a.actor, a.tok, a.dev_id, a.obj, body,
+				a.now) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			rep.destroy()
+			a.ok_calls++
+		}
+	}
+}
+
+struct MgmtPollWorkerArgs {
+mut:
+	gate           &MgmtTsanGate
+	client         &ManagementClient
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	dev_id         &iot.DeviceId
+	obj            ObjectRef
+	now            provenance.SampleTime
+	polls          int
+	saw_closed     bool
+	unexpected_err int
+}
+
+fn mgmt_poll_worker(args &MgmtPollWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		if mut rep := a.client.read(mut ctx, a.actor, a.tok, a.dev_id, a.obj, a.now) {
+			rep.destroy()
+			a.polls++
+			a.gate.mark_progress()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+			} else {
+				a.unexpected_err = code
+				a.gate.mark_failed()
+				return
+			}
+		}
+	}
+}
+
+fn test_concurrent_management_ops_and_close_tsan() ! {
+	mut h := new_harness('tenant-acme', true, true)!
+	defer {
+		h.destroy()
+		unsafe { free(h) }
+	}
+	mut dev_id := make_test_device_id('tenant-acme', 'sensor-01')!
+	defer {
+		dev_id.destroy()
+	}
+	obj := parse_object_ref('/3303/0/5700', 1)!
+	mut pay := [u8(`4`), `2`]
+	defer {
+		unsafe { pay.free() }
+	}
+	mut pctx := &SyncMgmtProvider{
+		obs_at:  h.t0
+		payload: pay
+	}
+	pctx.mtx.init()
+	defer {
+		pctx.mtx.destroy()
+		unsafe { free(pctx) }
+	}
+
+	client_val := new_management_client(ManagementConfig{
+		tenant_id:         'tenant-acme'
+		max_payload_bytes: 64
+		max_report_age:    30 * time.second
+		credential_policy: .require_active_enrollment
+	}, ManagementProviderRef{
+		self:       voidptr(pctx)
+		name:       'sync-mgmt'
+		execute_fn: sync_mgmt_execute_fn
+	}, mut h.cap_reg, mut h.reg, mut h.prov)!
+	mut client := &ManagementClient{}
+	unsafe {
+		*client = client_val
+	}
+	defer {
+		client.destroy()
+		unsafe { free(client) }
+	}
+
+	mut gate := &MgmtTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w_r := &MgmtOpWorkerArgs{
+		gate:          gate
+		client:        client
+		actor:         h.actor
+		tok:           h.obj_tok
+		dev_id:        &dev_id
+		obj:           obj
+		now:           h.t0
+		do_write_exec: false
+		iters:         20
+	}
+	mut w_we := &MgmtOpWorkerArgs{
+		gate:          gate
+		client:        client
+		actor:         h.actor
+		tok:           h.obj_tok
+		dev_id:        &dev_id
+		obj:           obj
+		now:           h.t0
+		do_write_exec: true
+		iters:         20
+	}
+	mut w_poll := &MgmtPollWorkerArgs{
+		gate:   gate
+		client: client
+		actor:  h.actor
+		tok:    h.obj_tok
+		dev_id: &dev_id
+		obj:    obj
+		now:    h.t0
+	}
+	defer {
+		unsafe {
+			free(w_r)
+			free(w_we)
+			free(w_poll)
+		}
+	}
+
+	mut r_joined := false
+	mut we_joined := false
+	mut poll_joined := false
+	t_r := spawn mgmt_op_worker(w_r)
+	t_we := spawn mgmt_op_worker(w_we)
+	t_poll := spawn mgmt_poll_worker(w_poll)
+	defer {
+		gate.signal_stop()
+		if !r_joined {
+			t_r.wait()
+		}
+		if !we_joined {
+			t_we.wait()
+		}
+		if !poll_joined {
+			t_poll.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(3, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'management tsan workers failed to become ready')
+	}
+	t_r.wait()
+	r_joined = true
+	t_we.wait()
+	we_joined = true
+	prog_ack := gate.wait_progress(1, 5 * time.second)
+
+	client.close()
+	closed_ack := gate.wait_closed_seen(5 * time.second)
+	gate.signal_stop()
+	t_poll.wait()
+	poll_joined = true
+
+	assert prog_ack
+	assert closed_ack
+	assert pctx.call_count() >= 40
+	assert w_r.unexpected_err == 0
+	assert w_r.ok_calls == 20
+	assert w_we.unexpected_err == 0
+	assert w_we.ok_calls == 20
+	assert w_poll.unexpected_err == 0
+	assert w_poll.polls > 0
+	assert w_poll.saw_closed
+
+	if mut after_rep := client.read(mut h.ctx, h.actor, h.obj_tok, &dev_id, obj, h.t0) {
+		after_rep.destroy()
+		assert false, 'read after close must fail'
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
 }

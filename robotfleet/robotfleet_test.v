@@ -13,6 +13,7 @@ import security.capabilities
 import security.identity
 import security.primitives
 import security.updates
+import sync
 import time
 
 struct MockSafetyAuthority {
@@ -748,4 +749,590 @@ fn test_adapter_register_view_health_and_handoff() {
 	}
 	adapter.destroy()
 	adapter.destroy()
+}
+
+struct RfTsanGate {
+mut:
+	mtx         sync.Mutex
+	ready       int
+	go          bool
+	stop        bool
+	progress    int
+	closed_seen int
+	failed      bool
+}
+
+fn (mut g RfTsanGate) mark_ready_and_wait() {
+	g.mtx.lock()
+	g.ready++
+	g.mtx.unlock()
+	for {
+		g.mtx.lock()
+		start := g.go || g.stop
+		g.mtx.unlock()
+		if start {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RfTsanGate) wait_all_ready_and_go(expected int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.ready >= expected {
+			g.go = true
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.go = true
+			g.stop = true
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RfTsanGate) mark_progress() {
+	g.mtx.lock()
+	g.progress++
+	g.mtx.unlock()
+}
+
+fn (mut g RfTsanGate) wait_progress(target int, timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.progress >= target {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || g.stop || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RfTsanGate) mark_closed_seen() {
+	g.mtx.lock()
+	g.closed_seen++
+	g.mtx.unlock()
+}
+
+fn (mut g RfTsanGate) wait_closed_seen(timeout time.Duration) bool {
+	sw := time.new_stopwatch()
+	for {
+		g.mtx.lock()
+		if g.closed_seen > 0 {
+			g.mtx.unlock()
+			return true
+		}
+		if g.failed || sw.elapsed() >= timeout {
+			g.mtx.unlock()
+			return false
+		}
+		g.mtx.unlock()
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn (mut g RfTsanGate) mark_failed() {
+	g.mtx.lock()
+	g.failed = true
+	g.mtx.unlock()
+}
+
+fn (mut g RfTsanGate) is_stopped() bool {
+	g.mtx.lock()
+	s := g.stop
+	g.mtx.unlock()
+	return s
+}
+
+fn (mut g RfTsanGate) signal_stop() {
+	g.mtx.lock()
+	g.go = true
+	g.stop = true
+	g.mtx.unlock()
+}
+
+struct SyncSafetyAuthority {
+mut:
+	mtx            sync.Mutex
+	min_valid_unix i64
+	max_valid_unix i64 = 1700003600
+	used_tokens    map[string]bool
+	calls          int
+}
+
+fn (mut s SyncSafetyAuthority) destroy() {
+	unsafe { s.used_tokens.free() }
+	s.mtx.destroy()
+}
+
+fn sync_verify_and_consume(self voidptr, mut _ctx bctx.Context, tenant_id string, fleet_name string, robot &RobotRef, _task_id string, clearance_token string, now_unix i64) ! {
+	mut st := unsafe { &SyncSafetyAuthority(self) }
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	st.calls++
+	if tenant_id == '' || fleet_name == '' || !robot.is_valid() {
+		return errors.new_literal(err_safety_clearance_required, .conflict, 'safety denied')
+	}
+	if now_unix < st.min_valid_unix || now_unix > st.max_valid_unix {
+		return errors.new_literal(err_safety_clearance_required, .conflict, 'clearance expired')
+	}
+	if clearance_token in st.used_tokens {
+		return errors.new_literal(err_safety_clearance_required, .conflict, 'clearance replay')
+	}
+	st.used_tokens[clearance_token] = true
+}
+
+struct SyncFleetProvider {
+mut:
+	mtx           sync.Mutex
+	obs_at        provenance.SampleTime
+	handoff_calls int
+}
+
+fn (mut p SyncFleetProvider) handoff_count() int {
+	p.mtx.lock()
+	c := p.handoff_calls
+	p.mtx.unlock()
+	return c
+}
+
+fn sync_fetch_snapshot(self voidptr, mut _ctx bctx.Context, robot &RobotRef) !RobotSnapshot {
+	mut st := unsafe { &SyncFleetProvider(self) }
+	st.mtx.lock()
+	obs := st.obs_at
+	st.mtx.unlock()
+	return new_robot_snapshot(robot, .idle, 90, obs, quality.valid(), 'task-idle')
+}
+
+fn sync_handoff(self voidptr, mut _ctx bctx.Context, _robot &RobotRef, _task_id string, _clearance_token string) ! {
+	mut st := unsafe { &SyncFleetProvider(self) }
+	st.mtx.lock()
+	st.handoff_calls++
+	st.mtx.unlock()
+}
+
+struct RfRegisterWorkerArgs {
+mut:
+	gate           &RfTsanGate
+	adapter        &RobotFleetAdapter
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	bot0           &RobotRef
+	bot2           &RobotRef
+	bot3           &RobotRef
+	done           int
+	unexpected_err int
+}
+
+fn rf_register_worker(args &RfRegisterWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	a.gate.mark_ready_and_wait()
+	a.adapter.register_robot(&ctx, a.actor, a.tok, a.bot2) or {
+		a.unexpected_err = errors.code_of(err)
+		errors.destroy_error(err)
+		return
+	}
+	a.done++
+	a.adapter.register_robot(&ctx, a.actor, a.tok, a.bot3) or {
+		a.unexpected_err = errors.code_of(err)
+		errors.destroy_error(err)
+		return
+	}
+	a.done++
+	// Re-register bot0 concurrently to exercise overwrite/destroy under st.mtx.
+	a.adapter.register_robot(&ctx, a.actor, a.tok, a.bot0) or {
+		a.unexpected_err = errors.code_of(err)
+		errors.destroy_error(err)
+		return
+	}
+	a.done++
+}
+
+struct RfHandoffWorkerArgs {
+mut:
+	gate           &RfTsanGate
+	adapter        &RobotFleetAdapter
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	device_key     string
+	tokens         []string
+	ok_unique      int
+	shared_ok      bool
+	unexpected_err int
+}
+
+fn rf_handoff_worker(args &RfHandoffWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	a.gate.mark_ready_and_wait()
+	if _ := a.adapter.request_task_handoff(mut ctx, a.actor, a.tok, a.device_key, 'task-shared',
+		'clr-shared')
+	{
+		a.shared_ok = true
+	} else {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code != err_safety_clearance_required {
+			a.unexpected_err = code
+			return
+		}
+	}
+	for i := 0; i < a.tokens.len; i++ {
+		if i == 3 {
+			if !a.gate.wait_progress(1, 5 * time.second) {
+				a.unexpected_err = -10
+				a.gate.mark_failed()
+				return
+			}
+		}
+		a.adapter.request_task_handoff(mut ctx, a.actor, a.tok, a.device_key, 'task-move',
+			a.tokens[i]) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		a.ok_unique++
+	}
+}
+
+struct RfViewWorkerArgs {
+mut:
+	gate           &RfTsanGate
+	adapter        &RobotFleetAdapter
+	actor          security.Principal
+	tok            capabilities.CapabilityToken
+	now            provenance.SampleTime
+	polls          int
+	saw_closed     bool
+	unexpected_err int
+}
+
+fn rf_view_worker(args &RfViewWorkerArgs) {
+	mut a := unsafe { args }
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	a.gate.mark_ready_and_wait()
+	for !a.gate.is_stopped() {
+		if mut fv := a.adapter.fleet_view(mut ctx, a.actor, a.tok, a.now) {
+			if mut hrep := fv.to_fleet_health_report() {
+				hrep.destroy()
+			} else {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				fv.destroy()
+				a.gate.mark_failed()
+				return
+			}
+			fv.destroy()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		if mut st := a.adapter.status(mut ctx, a.actor, a.tok, a.now) {
+			st.destroy()
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code == err_closed {
+				a.saw_closed = true
+				a.gate.mark_closed_seen()
+				continue
+			}
+			a.unexpected_err = code
+			a.gate.mark_failed()
+			return
+		}
+		a.polls++
+		a.gate.mark_progress()
+	}
+}
+
+fn test_concurrent_robotfleet_register_view_handoff_and_close_tsan() ! {
+	mut mc := base_clock.new_manual_clock(base_clock.from_v_time(time.unix(1700000100),
+		.manual)!, 1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	now := provenance.from_instant(mc.monotonic_now()!)!
+	mut cap_reg := capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     32
+		max_delegation_depth: 4
+		clock:                clk
+	})!
+	defer {
+		cap_reg.destroy()
+	}
+	mut reg := registry.open_memory(registry.RegistryConfig{
+		tenant_id:             'tenant-acme'
+		persistence:           .memory_only
+		max_devices:           16
+		max_groups:            4
+		max_members_per_group: 8
+		max_page_size:         8
+	}, mut cap_reg)!
+	defer {
+		reg.destroy()
+	}
+	mut roles := []string{cap: 1}
+	unsafe { roles.flags.set(.noslices) }
+	roles << 'fleet-op'.clone()
+	defer {
+		unsafe { roles.free() }
+	}
+	mut actor := security.new_owned_principal('rf-op', 'idp.acme.test', 'tenant-acme',
+		roles)!
+	defer {
+		actor.destroy()
+	}
+	reg_scope := registry.scope_for_tenant('tenant-acme')!
+	defer {
+		unsafe { reg_scope.free() }
+	}
+	reg_tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           reg_scope
+		tenant_id:       'tenant-acme'
+		rights:          registry.right_read | registry.right_write
+		expires_at_unix: 1700003600
+	})!
+	rf_scope := scope_for_fleet('tenant-acme', 'warehouse-a')!
+	defer {
+		unsafe { rf_scope.free() }
+	}
+	rf_tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           rf_scope
+		tenant_id:       'tenant-acme'
+		rights:          right_read | right_write | right_exec
+		expires_at_unix: 1700003600
+	})!
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut d0 := make_test_device_id(clk, 'tenant-acme', 'bot-0')!
+	defer {
+		d0.destroy()
+	}
+	mut d1 := make_test_device_id(clk, 'tenant-acme', 'bot-1')!
+	defer {
+		d1.destroy()
+	}
+	mut d2 := make_test_device_id(clk, 'tenant-acme', 'bot-2')!
+	defer {
+		d2.destroy()
+	}
+	mut d3 := make_test_device_id(clk, 'tenant-acme', 'bot-3')!
+	defer {
+		d3.destroy()
+	}
+	register_dev_in_reg(mut reg, &ctx, actor, reg_tok, &d0, now)!
+	register_dev_in_reg(mut reg, &ctx, actor, reg_tok, &d1, now)!
+	register_dev_in_reg(mut reg, &ctx, actor, reg_tok, &d2, now)!
+	register_dev_in_reg(mut reg, &ctx, actor, reg_tok, &d3, now)!
+
+	mut b0 := new_robot_ref(&d0, 'warehouse-a', 'amr')!
+	defer {
+		b0.destroy()
+	}
+	mut b1 := new_robot_ref(&d1, 'warehouse-a', 'amr')!
+	defer {
+		b1.destroy()
+	}
+	mut b2 := new_robot_ref(&d2, 'warehouse-a', 'amr')!
+	defer {
+		b2.destroy()
+	}
+	mut b3 := new_robot_ref(&d3, 'warehouse-a', 'amr')!
+	defer {
+		b3.destroy()
+	}
+
+	mut sstate := &SyncSafetyAuthority{
+		min_valid_unix: 1700000000
+		max_valid_unix: 1700003600
+	}
+	sstate.mtx.init()
+	defer {
+		sstate.destroy()
+		unsafe { free(sstate) }
+	}
+	mut pstate := &SyncFleetProvider{
+		obs_at: now
+	}
+	pstate.mtx.init()
+	defer {
+		pstate.mtx.destroy()
+		unsafe { free(pstate) }
+	}
+
+	adapter_val := new_robot_fleet_adapter(RobotFleetConfig{
+		tenant_id:        'tenant-acme'
+		fleet_name:       'warehouse-a'
+		max_robots:       8
+		max_snapshot_age: 30 * time.second
+		clock:            clk
+	}, RobotFleetProviderRef{
+		self:              voidptr(pstate)
+		name:              'sync-rmf'
+		fetch_snapshot_fn: sync_fetch_snapshot
+		handoff_fn:        sync_handoff
+	}, SafetyAuthorityRef{
+		self:                  voidptr(sstate)
+		name:                  'sync-safety'
+		verify_and_consume_fn: sync_verify_and_consume
+	}, mut cap_reg, mut reg)!
+	mut adapter := &RobotFleetAdapter{}
+	unsafe {
+		*adapter = adapter_val
+	}
+	defer {
+		adapter.destroy()
+		unsafe { free(adapter) }
+	}
+	adapter.register_robot(&ctx, actor, rf_tok, &b0)!
+	adapter.register_robot(&ctx, actor, rf_tok, &b1)!
+
+	toks1 := ['clr-1-0', 'clr-1-1', 'clr-1-2', 'clr-1-3', 'clr-1-4', 'clr-1-5']
+	toks2 := ['clr-2-0', 'clr-2-1', 'clr-2-2', 'clr-2-3', 'clr-2-4', 'clr-2-5']
+	defer {
+		unsafe {
+			(&array(&toks1)).free()
+			(&array(&toks2)).free()
+		}
+	}
+
+	mut gate := &RfTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut w_reg := &RfRegisterWorkerArgs{
+		gate:    gate
+		adapter: adapter
+		actor:   actor
+		tok:     rf_tok
+		bot0:    &b0
+		bot2:    &b2
+		bot3:    &b3
+	}
+	mut w_h1 := &RfHandoffWorkerArgs{
+		gate:       gate
+		adapter:    adapter
+		actor:      actor
+		tok:        rf_tok
+		device_key: 'bot-0'
+		tokens:     toks1
+	}
+	mut w_h2 := &RfHandoffWorkerArgs{
+		gate:       gate
+		adapter:    adapter
+		actor:      actor
+		tok:        rf_tok
+		device_key: 'bot-1'
+		tokens:     toks2
+	}
+	mut w_view := &RfViewWorkerArgs{
+		gate:    gate
+		adapter: adapter
+		actor:   actor
+		tok:     rf_tok
+		now:     now
+	}
+	defer {
+		unsafe {
+			free(w_reg)
+			free(w_h1)
+			free(w_h2)
+			free(w_view)
+		}
+	}
+
+	mut reg_joined := false
+	mut h1_joined := false
+	mut h2_joined := false
+	mut view_joined := false
+	t_reg := spawn rf_register_worker(w_reg)
+	t_h1 := spawn rf_handoff_worker(w_h1)
+	t_h2 := spawn rf_handoff_worker(w_h2)
+	t_view := spawn rf_view_worker(w_view)
+	defer {
+		gate.signal_stop()
+		if !reg_joined {
+			t_reg.wait()
+		}
+		if !h1_joined {
+			t_h1.wait()
+		}
+		if !h2_joined {
+			t_h2.wait()
+		}
+		if !view_joined {
+			t_view.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(4, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'robotfleet tsan workers failed to become ready')
+	}
+	t_reg.wait()
+	reg_joined = true
+	t_h1.wait()
+	h1_joined = true
+	t_h2.wait()
+	h2_joined = true
+	prog_ack := gate.wait_progress(1, 5 * time.second)
+
+	adapter.close()
+	closed_ack := gate.wait_closed_seen(5 * time.second)
+	gate.signal_stop()
+	t_view.wait()
+	view_joined = true
+
+	assert prog_ack
+	assert closed_ack
+	assert w_reg.unexpected_err == 0
+	assert w_reg.done == 3
+	assert w_h1.unexpected_err == 0
+	assert w_h1.ok_unique == 6
+	assert w_h2.unexpected_err == 0
+	assert w_h2.ok_unique == 6
+	assert w_h1.shared_ok != w_h2.shared_ok
+	assert pstate.handoff_count() == 13
+	assert w_view.unexpected_err == 0
+	assert w_view.polls > 0
+	assert w_view.saw_closed
 }
