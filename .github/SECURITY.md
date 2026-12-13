@@ -13,9 +13,9 @@ an explicit version support policy. No response-time SLA is promised.
 ## Reporting a vulnerability
 
 Use [GitHub Private Vulnerability Reporting](https://github.com/radoxv/iot/security/advisories/new).
-If unavailable, contact `275622300+rad-ox@users.noreply.github.com` privately. Before publishing, verify
-the private reporting link and replace any generated `users.noreply.github.com`
-alias with a monitored address; GitHub's commit privacy alias does not receive mail.
+If private reporting is unavailable, follow the organization-level
+[Security Policy](https://github.com/radoxv/.github/blob/main/SECURITY.md);
+do not disclose vulnerability details in public issues or pull requests.
 
 Include the affected version, platform and V revision, minimal reproduction,
 impact and prerequisites, and any suggested mitigation. Sanitize attachments

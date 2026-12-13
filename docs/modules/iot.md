@@ -12,7 +12,7 @@ clock-domain freshness-checked `DeviceStatus`, and the composed `Device` record.
 
 ## Key Types & Signatures
 
-- `pub const version = '0.1.0'`
+- `pub const version = '0.1.1'`
 - `pub fn discovery_is_authenticated() bool` (always `false`)
 - `pub enum IdentityTrust { unset, unverified_discovery_hint, authenticated_credential, attested_hardware }`
 - `pub enum ConnectivityState { unset, online, degraded, offline, unknown }`
