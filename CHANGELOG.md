@@ -4,7 +4,13 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- **`iot.offline` crash recovery:** allow valid monotonic post-crash
+  `rec_mark_inflight` re-dispatch during journal replay, advance checkpoint and
+  reclaim committed `.acked` entries during `rec_drop_oldest` replay so
+  subsequent `rec_retry` checkpoints reconcile cleanly, return `err_invalid_state`
+  consistently when replaying `ack`/`mark_inflight`/`record_retry` against
+  reclaimed `.acked` entries, and add unclean-reopen / torn-frame / ACK-replay
+  crash-boundary tests.
 
 ## 0.1.0
 
