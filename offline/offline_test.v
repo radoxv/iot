@@ -630,3 +630,398 @@ fn test_hardening_128_byte_ids_and_payload_reclamation() ! {
 	assert s.stats().pending_count == 0
 	assert s.stats().inflight_count == 0
 }
+
+fn write_crash_fixture(path string, data []u8) ! {
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	if data.len > 0 {
+		_ = f.write(data)!
+	}
+}
+
+fn test_ack_persistence_boundaries_unclean_reopen_and_replay() ! {
+	tdir := os.temp_dir()
+	pid := os.getpid()
+	jpath := '${tdir}/iot_offline_ack_live_${pid}.jrnl'
+	pre_path := '${tdir}/iot_offline_ack_pre_${pid}.jrnl'
+	pre2_path := '${tdir}/iot_offline_ack_pre2_${pid}.jrnl'
+	torn_path := '${tdir}/iot_offline_ack_torn_${pid}.jrnl'
+	post_path := '${tdir}/iot_offline_ack_post_${pid}.jrnl'
+	ooo_path := '${tdir}/iot_offline_ack_ooo_${pid}.jrnl'
+	full_path := '${tdir}/iot_offline_ack_full_${pid}.jrnl'
+	unsafe { tdir.free() }
+	paths := [jpath, pre_path, pre2_path, torn_path, post_path, ooo_path, full_path]
+	for p in paths {
+		if os.exists(p) {
+			os.rm(p)!
+		}
+	}
+	defer {
+		for p in paths {
+			if os.exists(p) {
+				os.rm(p) or {}
+			}
+			unsafe { p.free() }
+		}
+		unsafe { (&array(&paths)).free() }
+	}
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	t1 := make_test_sample_time(1700000500, 1001)!
+	t2 := make_test_sample_time(1700000600, 2002)!
+	t3 := make_test_sample_time(1700000700, 3003)!
+	q1 := quality.new_quality(.valid, .ok, 0x05)!
+	mut dev := iot.DeviceId{}
+	make_test_device_id_into('tenant-a', 'dev-ack-crash', mut dev)!
+	defer {
+		dev.destroy()
+	}
+	mut p1 := [u8(`p`), `a`, `y`, `-`, `1`]
+	mut p2 := [u8(`p`), `a`, `y`, `-`, `2`]
+	mut p3 := [u8(`p`), `a`, `y`, `-`, `3`]
+	defer {
+		unsafe {
+			p1.free()
+			p2.free()
+			p3.free()
+		}
+	}
+
+	cfg := make_test_cfg('tenant-a', 4, 8, 3, .reject_new)
+	mut s1 := open_file(jpath, cfg)!
+	defer {
+		s1.destroy()
+	}
+	_ = s1.enqueue(&ctx, &dev, 'k1', p1, t1, q1)!
+	_ = s1.enqueue(&ctx, &dev, 'k2', p2, t2, q1)!
+	st1 := s1.mark_inflight(&ctx, 1, 100)!
+
+	// Boundary 1: snapshot live file BEFORE ack() without calling close() or sync().
+	pre_ack_bytes := os.read_bytes(jpath)!
+	defer {
+		unsafe { pre_ack_bytes.free() }
+	}
+	write_crash_fixture(pre_path, pre_ack_bytes)!
+	mut s_pre := open_file(pre_path, cfg)!
+	defer {
+		s_pre.destroy()
+	}
+	ds1_pre := s_pre.delivery_state(1)!
+	assert ds1_pre.status == .retry_scheduled
+	assert ds1_pre.attempts == 1
+	assert ds1_pre.attempt_id == st1.attempt_id
+	assert s_pre.checkpoint()!.committed_seq == 0
+	assert s_pre.stats().pending_count == 2
+	assert s_pre.stats().inflight_count == 0
+	assert s_pre.stats().acked_count == 0
+
+	// Replaying pre-crash ACK before re-dispatch fails closed without mutating state.
+	if _ := s_pre.ack(&ctx, 1, st1.attempt_id) {
+		assert false, 'replaying ACK on recovered retry_scheduled entry must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_state
+		errors.destroy_error(err)
+	}
+
+	// Re-dispatch after crash recovery gets a fresh attempt_id; stale pre-crash ACK fails.
+	st1_retry := s_pre.mark_inflight(&ctx, 1, 200)!
+	assert st1_retry.attempt_id > st1.attempt_id
+	assert st1_retry.attempts == 2
+	if _ := s_pre.ack(&ctx, 1, st1.attempt_id) {
+		assert false, 'stale pre-crash attempt_id must fail after re-dispatch'
+	} else {
+		assert errors.code_of(err) == err_stale_attempt
+		errors.destroy_error(err)
+	}
+	ck_pre := s_pre.ack(&ctx, 1, st1_retry.attempt_id)!
+	assert ck_pre.is_valid()
+	assert ck_pre.committed_seq == 1
+	assert ck_pre.acked_count == 1
+
+	// Reopening AGAIN without close() must replay consecutive post-crash mark_inflight + ack cleanly.
+	pre2_bytes := os.read_bytes(pre_path)!
+	defer {
+		unsafe { pre2_bytes.free() }
+	}
+	write_crash_fixture(pre2_path, pre2_bytes)!
+	mut s_pre2 := open_file(pre2_path, cfg)!
+	defer {
+		s_pre2.destroy()
+	}
+	assert s_pre2.delivery_state(1)!.status == .acked
+	assert s_pre2.checkpoint()!.committed_seq == 1
+	assert s_pre2.checkpoint()!.acked_count == 1
+	if _ := s_pre2.ack(&ctx, 1, st1_retry.attempt_id) {
+		assert false, 'replaying ACK after reopen of committed entry must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_state
+		errors.destroy_error(err)
+	}
+
+	// Boundary 2: persist ack() on s1 WITHOUT close(), then sweep EVERY torn byte cut
+	// across the newly appended rec_ack frame.
+	ck_live := s1.ack(&ctx, 1, st1.attempt_id)!
+	assert ck_live.is_valid()
+	assert ck_live.committed_seq == 1
+	post_ack_bytes := os.read_bytes(jpath)!
+	defer {
+		unsafe { post_ack_bytes.free() }
+	}
+	assert post_ack_bytes.len > pre_ack_bytes.len
+
+	mid_cut := pre_ack_bytes.len + (post_ack_bytes.len - pre_ack_bytes.len) / 2
+	for cut := pre_ack_bytes.len + 1; cut < post_ack_bytes.len; cut++ {
+		write_crash_fixture(torn_path, unsafe { post_ack_bytes[..cut] })!
+		mut s_torn := open_file(torn_path, cfg)!
+		assert s_torn.delivery_state(1)!.status == .retry_scheduled
+		assert s_torn.checkpoint()!.committed_seq == 0
+		assert s_torn.checkpoint()!.acked_count == 0
+		mut pb := s_torn.pending(4)!
+		assert pb.len() == 2
+		mut e1 := pb.at(0)!
+		assert e1.seq() == 1 && e1.payload_view() == p1
+		e1.destroy()
+		pb.destroy()
+		if _ := s_torn.ack(&ctx, 1, st1.attempt_id) {
+			s_torn.destroy()
+			assert false, 'pre-crash ACK replay on torn-ack recovery must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_state
+			errors.destroy_error(err)
+		}
+		if cut == mid_cut {
+			d_rec := s_torn.mark_inflight(&ctx, 1, 300)!
+			ck_rec := s_torn.ack(&ctx, 1, d_rec.attempt_id)!
+			assert ck_rec.committed_seq == 1 && ck_rec.acked_count == 1
+			// Verify torn-tail truncation + subsequent append survives another reopen.
+			s_torn.destroy()
+			mut s_torn2 := open_file(torn_path, cfg)!
+			assert s_torn2.delivery_state(1)!.status == .acked
+			assert s_torn2.checkpoint()!.committed_seq == 1
+			s_torn2.destroy()
+		} else {
+			s_torn.destroy()
+		}
+	}
+
+	// Boundary 3a: unclean crash immediately AFTER full rec_ack persisted (contiguous/reclaimed).
+	write_crash_fixture(post_path, post_ack_bytes)!
+	mut s_post := open_file(post_path, cfg)!
+	defer {
+		s_post.destroy()
+	}
+	assert s_post.delivery_state(1)!.status == .acked
+	assert s_post.checkpoint()!.committed_seq == 1
+	assert s_post.checkpoint()!.acked_count == 1
+	if _ := s_post.ack(&ctx, 1, st1.attempt_id) {
+		assert false, 'replaying ACK for already-acked reclaimed seq must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_state
+		errors.destroy_error(err)
+	}
+	if _ := s_post.mark_inflight(&ctx, 1, 400) {
+		assert false, 'mark_inflight on already-acked reclaimed seq must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_state
+		errors.destroy_error(err)
+	}
+	assert s_post.checkpoint()!.committed_seq == 1
+	assert s_post.stats().acked_count == 1
+
+	// Boundary 3b: unclean crash immediately AFTER out-of-order rec_ack persisted (not yet reclaimed).
+	_ = s1.enqueue(&ctx, &dev, 'k3', p3, t3, q1)!
+	st3 := s1.mark_inflight(&ctx, 3, 500)!
+	ck_ooo := s1.ack(&ctx, 3, st3.attempt_id)!
+	assert ck_ooo.committed_seq == 1
+	assert ck_ooo.acked_count == 2
+	ooo_bytes := os.read_bytes(jpath)!
+	defer {
+		unsafe { ooo_bytes.free() }
+	}
+	write_crash_fixture(ooo_path, ooo_bytes)!
+	mut s_ooo := open_file(ooo_path, cfg)!
+	defer {
+		s_ooo.destroy()
+	}
+	assert s_ooo.delivery_state(3)!.status == .acked
+	assert s_ooo.delivery_state(2)!.status == .pending
+	assert s_ooo.checkpoint()!.committed_seq == 1
+	assert s_ooo.checkpoint()!.acked_count == 2
+	if _ := s_ooo.ack(&ctx, 3, st3.attempt_id) {
+		assert false, 'replaying ACK for out-of-order acked seq must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_state
+		errors.destroy_error(err)
+	}
+	st2 := s_ooo.mark_inflight(&ctx, 2, 600)!
+	ck_ooo_done := s_ooo.ack(&ctx, 2, st2.attempt_id)!
+	assert ck_ooo_done.is_valid()
+	assert ck_ooo_done.committed_seq == 3
+	assert ck_ooo_done.acked_count == 3
+
+	// Boundary 4: append_journal_ack failure at max_total_bytes rolls back live state atomically
+	// and preserves pre-ack payload on unclean reopen.
+	ack_delta := u64(post_ack_bytes.len - pre_ack_bytes.len)
+	mut probe_cfg := cfg
+	probe_cfg = SpoolConfig{
+		...cfg
+		journal: journal.JournalConfig{
+			...cfg.journal
+			max_record_bytes: 256
+			max_total_bytes:  65536
+		}
+	}
+	mut s_tight_probe := open_file(full_path, probe_cfg)!
+	_ = s_tight_probe.enqueue(&ctx, &dev, 'tf1', p1, t1, q1)!
+	_ = s_tight_probe.enqueue(&ctx, &dev, 'tf2', p2, t2, q1)!
+	_ = s_tight_probe.enqueue(&ctx, &dev, 'tf3', p3, t3, q1)!
+	_ = s_tight_probe.mark_inflight(&ctx, 1, 700)!
+	base_bytes := os.read_bytes(full_path)!
+	base_len := u64(base_bytes.len)
+	unsafe { base_bytes.free() }
+	s_tight_probe.destroy()
+	assert base_len >= 256
+
+	// Recreate file with cap large enough for enqueue+mark_inflight, but strictly too small for ack.
+	os.rm(full_path)!
+	mut tight_cfg := probe_cfg
+	tight_cfg = SpoolConfig{
+		...probe_cfg
+		journal: journal.JournalConfig{
+			...probe_cfg.journal
+			max_total_bytes: base_len + ack_delta - 1
+		}
+	}
+	mut s_full := open_file(full_path, tight_cfg)!
+	defer {
+		s_full.destroy()
+	}
+	_ = s_full.enqueue(&ctx, &dev, 'tf1', p1, t1, q1)!
+	_ = s_full.enqueue(&ctx, &dev, 'tf2', p2, t2, q1)!
+	_ = s_full.enqueue(&ctx, &dev, 'tf3', p3, t3, q1)!
+	st_full := s_full.mark_inflight(&ctx, 1, 700)!
+	if _ := s_full.ack(&ctx, 1, st_full.attempt_id) {
+		assert false, 'ack exceeding journal max_total_bytes must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Live state rolled back atomically to .inflight; checkpoint and counters untouched.
+	assert s_full.delivery_state(1)!.status == .inflight
+	assert s_full.checkpoint()!.committed_seq == 0
+	assert s_full.stats().acked_count == 0
+	assert s_full.stats().inflight_count == 1
+
+	// Reopening with ample quota recovers seq 1 cleanly as .retry_scheduled with payload intact.
+	mut s_full_reopen := open_file(full_path, cfg)!
+	defer {
+		s_full_reopen.destroy()
+	}
+	assert s_full_reopen.delivery_state(1)!.status == .retry_scheduled
+	mut fb := s_full_reopen.pending(4)!
+	defer {
+		fb.destroy()
+	}
+	assert fb.len() == 3
+	mut fe1 := fb.at(0)!
+	defer {
+		fe1.destroy()
+	}
+	assert fe1.seq() == 1
+	assert fe1.payload_view() == p1
+}
+
+fn test_drop_oldest_out_of_order_ack_retry_unclean_recovery() ! {
+	tdir := os.temp_dir()
+	pid := os.getpid()
+	jpath := '${tdir}/iot_offline_drop_ooo_${pid}.jrnl'
+	snap_path := '${tdir}/iot_offline_drop_ooo_snap_${pid}.jrnl'
+	unsafe { tdir.free() }
+	if os.exists(jpath) {
+		os.rm(jpath)!
+	}
+	if os.exists(snap_path) {
+		os.rm(snap_path)!
+	}
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or {}
+		}
+		if os.exists(snap_path) {
+			os.rm(snap_path) or {}
+		}
+		unsafe {
+			jpath.free()
+			snap_path.free()
+		}
+	}
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	t0 := make_test_sample_time(1700000900, 900)!
+	q0 := quality.valid()
+	mut dev := iot.DeviceId{}
+	make_test_device_id_into('tenant-a', 'dev-drop-ooo', mut dev)!
+	defer {
+		dev.destroy()
+	}
+	mut p := [u8(`d`), `r`, `o`, `p`]
+	defer {
+		unsafe { p.free() }
+	}
+
+	cfg := make_test_cfg('tenant-a', 2, 6, 3, .drop_oldest_unacked)
+	mut s1 := open_file(jpath, cfg)!
+	defer {
+		s1.destroy()
+	}
+	_ = s1.enqueue(&ctx, &dev, 'k1', p, t0, q0)!
+	_ = s1.enqueue(&ctx, &dev, 'k2', p, t0, q0)!
+	d2 := s1.mark_inflight(&ctx, 2, 100)!
+	_ = s1.ack(&ctx, 2, d2.attempt_id)!
+	_ = s1.enqueue(&ctx, &dev, 'k3', p, t0, q0)!
+	r4 := s1.enqueue(&ctx, &dev, 'k4', p, t0, q0)!
+	assert r4.dropped_oldest
+	assert s1.checkpoint()!.committed_seq == 2
+	d3 := s1.mark_inflight(&ctx, 3, 200)!
+	_ = s1.record_retry(&ctx, 3, d3.attempt_id, -42, 250)!
+
+	// Unclean snapshot without close(); replay must reconcile drop_oldest checkpoint progression
+	// before verifying the subsequent non-terminal rec_retry checkpoint.
+	snap_bytes := os.read_bytes(jpath)!
+	defer {
+		unsafe { snap_bytes.free() }
+	}
+	write_crash_fixture(snap_path, snap_bytes)!
+	mut s2 := open_file(snap_path, cfg)!
+	defer {
+		s2.destroy()
+	}
+	ck2 := s2.checkpoint()!
+	assert ck2.is_valid()
+	assert ck2.committed_seq == 2
+	assert ck2.acked_count == 1
+	assert s2.stats().dropped_count == 1
+	assert s2.delivery_state(2)!.status == .acked
+	assert s2.delivery_state(3)!.status == .retry_scheduled
+	assert s2.delivery_state(4)!.status == .pending
+	if _ := s2.delivery_state(1) {
+		assert false, 'dropped seq 1 must be absent after recovery'
+	} else {
+		assert errors.code_of(err) == err_not_found
+		errors.destroy_error(err)
+	}
+	if _ := s2.ack(&ctx, 2, d2.attempt_id) {
+		assert false, 'replaying ACK for reclaimed seq 2 after drop_oldest recovery must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_state
+		errors.destroy_error(err)
+	}
+}

@@ -1184,6 +1184,16 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				...st.stats
 				dropped_count: st.stats.dropped_count + 1
 			}
+			c_seq := compute_committed_seq(st)
+			if c_seq > st.ckpt.committed_seq {
+				st.ckpt = build_checkpoint(st.journal_id, c_seq, st.stats.acked_count,
+					st.stats.dead_letter_count) or {
+					jrec.destroy()
+					cur.destroy()
+					return err
+				}
+				reclaim_committed_acked(mut st, st.ckpt.committed_seq)
+			}
 		} else if tag == rec_mark_inflight {
 			seq := r.read_u64_le() or {
 				errors.destroy_error(err)
@@ -1215,8 +1225,16 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'mark_inflight references unknown seq')
 			}
-			cur_st := st.entries[idx].state_val.status
-			if cur_st != .pending && cur_st != .retry_scheduled {
+			cur_val := st.entries[idx].state_val
+			cur_st := cur_val.status
+			valid_normal := (cur_st == .pending || cur_st == .retry_scheduled) && attempt_id > 0
+				&& attempts == cur_val.attempts + 1
+			// A prior process may have crashed while an entry was .inflight; on reopen
+			// that entry recovers in-memory to .retry_scheduled and a subsequent
+			// mark_inflight appends another rec_mark_inflight with strictly higher attempt_id.
+			valid_post_crash_redispatch := cur_st == .inflight && attempt_id > cur_val.attempt_id
+				&& attempts == cur_val.attempts + 1
+			if !valid_normal && !valid_post_crash_redispatch {
 				jrec.destroy()
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'mark_inflight requires pending or retry_scheduled entry')
@@ -1480,6 +1498,7 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 	c_seq := compute_committed_seq(st)
 	if c_seq > st.ckpt.committed_seq {
 		st.ckpt = build_checkpoint(st.journal_id, c_seq, st.stats.acked_count, st.stats.dead_letter_count)!
+		reclaim_committed_acked(mut st, st.ckpt.committed_seq)
 	}
 }
 
@@ -1790,6 +1809,11 @@ pub fn (mut s Spool) mark_inflight(ctx &bctx.Context, seq u64, now_ns u64) !Deli
 	}
 	idx := find_entry_index(st.entries, seq)
 	if idx < 0 {
+		if ds := st.acked_states[seq] {
+			if ds.status == .acked {
+				return errors.new_literal(err_invalid_state, .conflict, 'entry is already acked')
+			}
+		}
 		return errors.new_literal(err_not_found, .not_found, 'spool entry not found')
 	}
 	cur := st.entries[idx].state_val
@@ -1831,6 +1855,11 @@ pub fn (mut s Spool) ack(ctx &bctx.Context, seq u64, attempt_id u64) !Checkpoint
 	}
 	idx := find_entry_index(st.entries, seq)
 	if idx < 0 {
+		if ds := st.acked_states[seq] {
+			if ds.status == .acked {
+				return errors.new_literal(err_invalid_state, .conflict, 'entry is already acked')
+			}
+		}
 		return errors.new_literal(err_not_found, .not_found, 'spool entry not found')
 	}
 	cur := st.entries[idx].state_val
@@ -1884,6 +1913,11 @@ pub fn (mut s Spool) record_retry(ctx &bctx.Context, seq u64, attempt_id u64, er
 	}
 	idx := find_entry_index(st.entries, seq)
 	if idx < 0 {
+		if ds := st.acked_states[seq] {
+			if ds.status == .acked {
+				return errors.new_literal(err_invalid_state, .conflict, 'entry is already acked')
+			}
+		}
 		return errors.new_literal(err_not_found, .not_found, 'spool entry not found')
 	}
 	cur := st.entries[idx].state_val
