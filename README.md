@@ -70,7 +70,7 @@ library for **V** (Phase 05 of the V6 ecosystem).
     `SafetyAuthorityRef` single-use clearance gating on a trusted clock
     (`enforces_physical_safety() == false`,
     `has_motion_actuation_authority() == false`).
-- **Dual memory mode (GC default & `-gc none`):** designed for **0 leaks**
+- **Dual memory mode (GC default & `-gc none`):** verified for **0 leaks**
   under Linux GCC ASan/LSan/UBSan (`make lsan` and `make ext-probe`) and **0
   diagnostics** under `vlint` (`make lint`).
 - **Strictly acyclic Phase-05 DAG:** runtime dependencies are limited

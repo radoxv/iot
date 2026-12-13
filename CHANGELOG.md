@@ -4,19 +4,25 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
-- Designed Phase-05 repository structure, documentation, public V interfaces,
-  and 11 DRIFT behavioural contracts (110 cases) covering all 11 V6 `iot`
-  surfaces (`140000..141099`) for dual GC / `-gc none` support:
+- No unreleased changes since `0.1.0`.
+
+## 0.1.0
+
+- Complete Phase-05 implementation, hardening, and verification across all 11
+  V6 `iot` surfaces (`140000..141099`) with dual GC / `-gc none` support:
   - Root module `iot` (`iot.device`, `140000..140099`): non-forgeable
     authenticated `DeviceId` derived exclusively from `security.identity.Identity`
     or `security.attestation.AttestationResult` (distinct from `new_discovery_hint`),
+    HMAC-SHA256 authenticated storage sealing (`seal_persisted_into`/
+    `unseal_persisted_device_id`), clock-domain-separated `SampleTime` codecs,
     `DeviceProfile` with `updates.SemVer`-composed `FirmwareVersion`,
     same-domain `DeviceStatus`, and `Device`.
   - Submodule `iot.registry` (`iot.registry`, `140100..140199`): tenant-isolated
     `Registry` bound at construction to `security.capabilities.CapabilityRegistry`
     with canonical `/iot/registry/<tenant_id>` scopes, monotonic per-key
     revisions across delete/reinsert, referentially checked `DeviceGroup`,
-    bounded pagination, and optional `storage.journal.Journal` persistence.
+    bounded pagination, and HMAC-authenticated `storage.journal.Journal`
+    persistence with strict replay validation.
   - Submodule `iot.provision` (`iot.provision`, `140200..140299`): enrollment
     lifecycle (`Enrollment`, `ProvisionResult`) with `TrustProviderRef`
     verified bootstrap, idempotency replay/conflict detection, redacted

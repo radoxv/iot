@@ -13,6 +13,7 @@ import iot
 import iot.firmware
 import iot.health
 import iot.registry
+import memory
 import observations.provenance
 import observe
 import security
@@ -45,8 +46,74 @@ pub fn executes_unapproved_changes() bool {
 // scope_for_tenant builds the canonical capability path `/iot/fleet/<tenant_id>`.
 // Caller owns the returned string under -gc none.
 pub fn scope_for_tenant(tenant_id string) !string {
-	_ = tenant_id
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !is_canonical_id(tenant_id) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid tenant_id for fleet scope')
+	}
+	return '/iot/fleet/' + tenant_id
+}
+
+fn clone_str(s string) string {
+	return if s == '' { '' } else { s.clone() }
+}
+
+fn is_canonical_id(s string) bool {
+	if s == '' || s.len > 128 {
+		return false
+	}
+	for i := 0; i < s.len; i++ {
+		b := s[i]
+		ok := (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
+			|| b == `.` || b == `_` || b == `:` || b == `-`
+		if !ok {
+			return false
+		}
+		if b == `.` && i + 1 < s.len && s[i + 1] == `.` {
+			return false
+		}
+	}
+	return true
+}
+
+fn check_ctx(ctx &bctx.Context) ! {
+	if !ctx.is_initialized() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'uninitialized context')
+	}
+	ctx.check() or {
+		code := errors.code_of(err)
+		errors.destroy_error(err)
+		if code == bctx.err_canceled {
+			return errors.new_literal(err_canceled, .canceled, 'fleet operation canceled')
+		}
+		if code == bctx.err_deadline_exceeded {
+			return errors.new_literal(err_deadline_exceeded, .timeout, 'fleet operation deadline exceeded')
+		}
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid context')
+	}
+}
+
+fn append_u32_be(mut dst []u8, v u32) {
+	dst << u8((v >> 24) & u32(0xff))
+	dst << u8((v >> 16) & u32(0xff))
+	dst << u8((v >> 8) & u32(0xff))
+	dst << u8(v & u32(0xff))
+}
+
+fn append_u64_be(mut dst []u8, v u64) {
+	dst << u8((v >> 56) & u64(0xff))
+	dst << u8((v >> 48) & u64(0xff))
+	dst << u8((v >> 40) & u64(0xff))
+	dst << u8((v >> 32) & u64(0xff))
+	dst << u8((v >> 24) & u64(0xff))
+	dst << u8((v >> 16) & u64(0xff))
+	dst << u8((v >> 8) & u64(0xff))
+	dst << u8(v & u64(0xff))
+}
+
+fn append_len_str(mut dst []u8, s string) {
+	append_u32_be(mut dst, u32(s.len))
+	for i := 0; i < s.len; i++ {
+		dst << s[i]
+	}
 }
 
 // ApprovalPolicy selects whether a rollout requires independent ChangePolicyRef approval or plans a dry run.
@@ -182,7 +249,26 @@ pub fn (o &DeviceRolloutOutcome) error_code() int {
 
 // destroy releases owned device_key string idempotently under -gc none.
 pub fn (mut o DeviceRolloutOutcome) destroy() {
+	if !o.initialized {
+		o = DeviceRolloutOutcome{}
+		return
+	}
+	if o.device_val.len > 0 {
+		unsafe { o.device_val.free() }
+	}
 	o = DeviceRolloutOutcome{}
+}
+
+fn clone_outcome(o &DeviceRolloutOutcome) DeviceRolloutOutcome {
+	if !o.initialized {
+		return DeviceRolloutOutcome{}
+	}
+	return DeviceRolloutOutcome{
+		device_val:  clone_str(o.device_val)
+		kind_val:    o.kind_val
+		err_val:     o.err_val
+		initialized: true
+	}
 }
 
 // RolloutReport records aggregate and per-device outcomes of a fleet rollout.
@@ -226,9 +312,13 @@ pub fn (r &RolloutReport) outcome_count() int {
 
 // outcome_at returns an owned clone of the DeviceRolloutOutcome at index.
 pub fn (r &RolloutReport) outcome_at(index int) !DeviceRolloutOutcome {
-	_ = r
-	_ = index
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !r.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized rollout report')
+	}
+	if index < 0 || index >= r.outcomes.len {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'rollout outcome index out of bounds')
+	}
+	return clone_outcome(&r.outcomes[index])
 }
 
 // succeeded_count returns the number of devices that succeeded.
@@ -248,6 +338,17 @@ pub fn (r &RolloutReport) skipped_count() int {
 
 // destroy releases all owned outcomes and strings idempotently under -gc none.
 pub fn (mut r RolloutReport) destroy() {
+	if !r.initialized {
+		r = RolloutReport{}
+		return
+	}
+	if r.group_val.len > 0 {
+		unsafe { r.group_val.free() }
+	}
+	for i := 0; i < r.outcomes.len; i++ {
+		r.outcomes[i].destroy()
+	}
+	unsafe { r.outcomes.free() }
 	r = RolloutReport{}
 }
 
@@ -267,14 +368,40 @@ pub struct FleetHealthReport {
 
 // new_fleet_health_report constructs a validated owned FleetHealthReport preserving the partition sum invariant.
 pub fn new_fleet_health_report(tenant_id string, group_id string, healthy_count int, degraded_count int, stale_count int, unknown_count int, faulty_count int) !FleetHealthReport {
-	_ = tenant_id
-	_ = group_id
-	_ = healthy_count
-	_ = degraded_count
-	_ = stale_count
-	_ = unknown_count
-	_ = faulty_count
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if tenant_id == '' || group_id == '' || healthy_count < 0 || degraded_count < 0
+		|| stale_count < 0 || unknown_count < 0 || faulty_count < 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid fleet health report inputs')
+	}
+	s1 := memory.checked_add_u64(u64(healthy_count), u64(degraded_count)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet health count overflow')
+	}
+	s2 := memory.checked_add_u64(s1, u64(stale_count)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet health count overflow')
+	}
+	s3 := memory.checked_add_u64(s2, u64(unknown_count)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet health count overflow')
+	}
+	total_u64 := memory.checked_add_u64(s3, u64(faulty_count)) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet health count overflow')
+	}
+	if total_u64 > u64(0x7fffffff) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet health total exceeds int range')
+	}
+	return FleetHealthReport{
+		tenant_val:  clone_str(tenant_id)
+		group_val:   clone_str(group_id)
+		total_val:   int(total_u64)
+		healthy_val: healthy_count
+		degrad_val:  degraded_count
+		stale_val:   stale_count
+		unknown_val: unknown_count
+		faulty_val:  faulty_count
+		initialized: true
+	}
 }
 
 // tenant_id returns a borrowed view of r's tenant identifier.
@@ -319,16 +446,106 @@ pub fn (r &FleetHealthReport) faulty_count() int {
 
 // destroy releases owned tenant_id and group_id strings idempotently under -gc none.
 pub fn (mut r FleetHealthReport) destroy() {
+	if !r.initialized {
+		r = FleetHealthReport{}
+		return
+	}
+	if r.tenant_val.len > 0 {
+		unsafe { r.tenant_val.free() }
+	}
+	if r.group_val.len > 0 {
+		unsafe { r.group_val.free() }
+	}
 	r = FleetHealthReport{}
 }
 
 struct FleetState {
 mut:
-	mtx     sync.Mutex
-	closed  bool
-	cap_reg &capabilities.CapabilityRegistry = unsafe { nil }
-	reg     &registry.Registry               = unsafe { nil }
-	audit   security.AuditLog
+	mtx                sync.Mutex
+	closed             bool
+	rollout_active     bool
+	cfg                FleetConfig
+	change_policy      ChangePolicyRef
+	executor           RolloutExecutorRef
+	cap_reg            &capabilities.CapabilityRegistry = unsafe { nil }
+	reg                &registry.Registry               = unsafe { nil }
+	audit              security.AuditLog
+	next_rollout_id    u64
+	exec_timestamps_ns []u64
+	last_mono_ns       u64
+	has_last_mono      bool
+}
+
+fn authorize_locked(mut st FleetState, ctx &bctx.Context, actor security.Principal, cap_tok capabilities.CapabilityToken, required_right u32) ! {
+	check_ctx(ctx)!
+	actor.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid actor principal')
+	}
+	if actor.tenant_id != st.cfg.tenant_id {
+		return errors.new_literal(err_tenant_mismatch, .conflict, 'actor tenant mismatch')
+	}
+	scope := scope_for_tenant(st.cfg.tenant_id)!
+	defer {
+		if scope.len > 0 {
+			unsafe { scope.free() }
+		}
+	}
+	st.cap_reg.check(cap_tok, required_right, scope) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_unauthorized, .conflict, 'capability check failed')
+	}
+}
+
+fn membership_digest(group &registry.DeviceGroup) !inspect.Digest {
+	n := group.len()
+	mut indices := []int{len: n, cap: n}
+	unsafe { indices.flags.set(.noslices) }
+	defer {
+		unsafe { indices.free() }
+	}
+	for i := 0; i < n; i++ {
+		indices[i] = i
+	}
+	for i := 1; i < n; i++ {
+		idx_key := indices[i]
+		key_s := group.member_at(idx_key) or { '' }
+		mut j := i - 1
+		for j >= 0 {
+			cmp_s := group.member_at(indices[j]) or { '' }
+			if cmp_s <= key_s {
+				break
+			}
+			indices[j + 1] = indices[j]
+			j--
+		}
+		indices[j + 1] = idx_key
+	}
+	tag := 'iot.fleet.group.v1'
+	ten := group.tenant_id()
+	gid := group.group_id()
+	mut total := tag.len + 4 + ten.len + 4 + gid.len + 8 + 4
+	for i := 0; i < n; i++ {
+		m := group.member_at(indices[i]) or { '' }
+		total += 4 + m.len
+	}
+	mut buf := []u8{cap: total}
+	unsafe { buf.flags.set(.noslices) }
+	defer {
+		unsafe { buf.free() }
+	}
+	for i := 0; i < tag.len; i++ {
+		buf << tag[i]
+	}
+	append_len_str(mut buf, ten)
+	append_len_str(mut buf, gid)
+	append_u64_be(mut buf, group.revision())
+	append_u32_be(mut buf, u32(n))
+	for i := 0; i < n; i++ {
+		m := group.member_at(indices[i]) or { '' }
+		append_len_str(mut buf, m)
+	}
+	return inspect.sha256_bytes(buf)
 }
 
 // Fleet is a single-owner handle to a heap-stable, mutex-protected fleet rollout coordinator
@@ -342,12 +559,42 @@ mut:
 // new_fleet constructs a validated tenant-scoped Fleet coordinator bound to trusted authorities.
 pub fn new_fleet(cfg FleetConfig, change_policy ChangePolicyRef, executor RolloutExecutorRef, mut cap_reg capabilities.CapabilityRegistry, mut reg registry.Registry) !Fleet {
 	cfg.validate()!
+	if !is_canonical_id(cfg.tenant_id) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid tenant_id in fleet config')
+	}
 	change_policy.validate()!
 	executor.validate()!
 	if !cap_reg.is_valid() || !reg.is_valid() || reg.tenant_id() != cfg.tenant_id {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid or tenant-mismatched capability/device registry')
 	}
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	mut audit := security.new_audit_log(cfg.audit_log) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'failed to initialize fleet audit log')
+	}
+	owned_cfg := FleetConfig{
+		tenant_id:             clone_str(cfg.tenant_id)
+		max_rollout_devices:   cfg.max_rollout_devices
+		rate_limit_per_window: cfg.rate_limit_per_window
+		rate_window:           cfg.rate_window
+		clock:                 cfg.clock
+		audit_log:             cfg.audit_log
+	}
+	mut exec_ts := []u64{cap: cfg.rate_limit_per_window}
+	unsafe { exec_ts.flags.set(.noslices) }
+	mut st := &FleetState{
+		cfg:                owned_cfg
+		change_policy:      change_policy
+		executor:           executor
+		cap_reg:            cap_reg
+		reg:                reg
+		audit:              audit
+		next_rollout_id:    1
+		exec_timestamps_ns: exec_ts
+	}
+	st.mtx.init()
+	return Fleet{
+		state: st
+	}
 }
 
 // execute_rollout validates capability, computes canonical membership_digest, requests approval
@@ -355,27 +602,448 @@ pub fn new_fleet(cfg FleetConfig, change_policy ChangePolicyRef, executor Rollou
 // resolves each device's authenticated DeviceId via the bound Registry, and applies serial rollout
 // steps with an exact integer ppm failure circuit-breaker.
 pub fn (mut f Fleet) execute_rollout(mut ctx bctx.Context, actor security.Principal, cap_tok capabilities.CapabilityToken, group &registry.DeviceGroup, target &firmware.FirmwareRef, policy RolloutPolicy) !RolloutReport {
-	_ = f
-	_ = ctx
-	_ = actor
-	_ = cap_tok
-	_ = group
-	_ = target
+	if f.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized fleet')
+	}
+	mut st := f.state
+	st.mtx.lock()
+	mut mtx_held := true
+	mut rollout_claimed := false
+	defer {
+		if rollout_claimed {
+			if !mtx_held {
+				st.mtx.lock()
+				mtx_held = true
+			}
+			st.rollout_active = false
+		}
+		if mtx_held {
+			st.mtx.unlock()
+			mtx_held = false
+		}
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'fleet is closed')
+	}
+	if st.rollout_active {
+		return errors.new_literal(err_limit_exceeded, .conflict, 'fleet rollout already in progress')
+	}
+	st.rollout_active = true
+	rollout_claimed = true
+	authorize_locked(mut st, &ctx, actor, cap_tok, right_write)!
 	policy.validate()!
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if !group.is_valid() || !target.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid device group or firmware target')
+	}
+	if group.tenant_id() != st.cfg.tenant_id {
+		return errors.new_literal(err_tenant_mismatch, .conflict, 'device group tenant mismatch')
+	}
+	n := group.len()
+	if n <= 0 {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'device group must not be empty')
+	}
+	if n > st.cfg.max_rollout_devices {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'device group exceeds max_rollout_devices')
+	}
+	if st.audit.len() >= st.cfg.audit_log.max_entries {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet audit log capacity exceeded')
+	}
+
+	mem_digest := membership_digest(group)!
+	rollout_id := st.next_rollout_id
+	st.next_rollout_id++
+
+	if policy.approval == .dry_run_only {
+		mut outcomes := []DeviceRolloutOutcome{cap: n}
+		unsafe { outcomes.flags.set(.noslices) }
+		mut ok_build := false
+		defer {
+			if !ok_build {
+				for i := 0; i < outcomes.len; i++ {
+					outcomes[i].destroy()
+				}
+				unsafe { outcomes.free() }
+			}
+		}
+		for i := 0; i < n; i++ {
+			key := group.member_at(i) or { '' }
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .dry_run_planned
+				err_val:     0
+				initialized: true
+			}
+		}
+		_ = st.audit.append(security.AuditEventInput{
+			severity:      .info
+			category:      'iot.fleet'
+			actor_subject: actor.subject
+			tenant_id:     st.cfg.tenant_id
+			action:        'rollout_dry_run'
+			resource:      group.group_id()
+			outcome:       .allow
+			detail:        'dry_run_completed'
+		}) or {
+			errors.destroy_error(err)
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet audit append failed')
+		}
+		ok_build = true
+		return RolloutReport{
+			id_val:      rollout_id
+			group_val:   clone_str(group.group_id())
+			group_rev:   group.revision()
+			status_val:  .dry_run_completed
+			outcomes:    outcomes
+			ok_count:    0
+			fail_count:  0
+			skip_count:  0
+			initialized: true
+		}
+	}
+
+	change_policy := st.change_policy
+	tenant_id := clone_str(st.cfg.tenant_id)
+	mtx_held = false
+	st.mtx.unlock()
+	mut approve_ok := true
+	change_policy.approve_fn(change_policy.self, mut ctx, actor, tenant_id, group.group_id(),
+		group.revision(), mem_digest, target, n, policy) or {
+		errors.destroy_error(err)
+		approve_ok = false
+	}
+	if tenant_id.len > 0 {
+		unsafe { tenant_id.free() }
+	}
+	st.mtx.lock()
+	mtx_held = true
+	if !approve_ok {
+		if _ := st.audit.append(security.AuditEventInput{
+			severity:      .warning
+			category:      'iot.fleet'
+			actor_subject: actor.subject
+			tenant_id:     st.cfg.tenant_id
+			action:        'rollout_approval'
+			resource:      group.group_id()
+			outcome:       .deny
+			detail:        'change_policy_denied'
+		}) {
+		} else {
+			errors.destroy_error(err)
+		}
+		return errors.new_literal(err_approval_required, .conflict, 'independent change policy approval required')
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'fleet is closed')
+	}
+
+	effective_min := if policy.min_samples_before_halt < n {
+		policy.min_samples_before_halt
+	} else {
+		n
+	}
+	mut outcomes := []DeviceRolloutOutcome{cap: n}
+	unsafe { outcomes.flags.set(.noslices) }
+	mut ok_build := false
+	defer {
+		if !ok_build {
+			for i := 0; i < outcomes.len; i++ {
+				outcomes[i].destroy()
+			}
+			unsafe { outcomes.free() }
+		}
+	}
+	mut status := RolloutStatus.completed
+	mut ok_count := 0
+	mut fail_count := 0
+	mut skip_count := 0
+	mut attempted := 0
+	mut halted_failure := false
+	mut halted_rate := false
+	mut halted_cancel := false
+
+	for i := 0; i < n; i++ {
+		key := group.member_at(i) or { '' }
+		if halted_failure || halted_cancel {
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .skipped_halted
+				err_val:     0
+				initialized: true
+			}
+			skip_count++
+			continue
+		}
+		if halted_rate {
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .skipped_rate_limited
+				err_val:     0
+				initialized: true
+			}
+			skip_count++
+			continue
+		}
+		if st.closed {
+			if attempted == 0 {
+				return errors.new_literal(err_closed, .closed, 'fleet is closed')
+			}
+			halted_cancel = true
+			status = .canceled
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .skipped_halted
+				err_val:     0
+				initialized: true
+			}
+			skip_count++
+			continue
+		}
+		check_ctx(&ctx) or {
+			if attempted == 0 {
+				return err
+			}
+			errors.destroy_error(err)
+			halted_cancel = true
+			status = .canceled
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .skipped_halted
+				err_val:     0
+				initialized: true
+			}
+			skip_count++
+			continue
+		}
+
+		now_ns := st.cfg.clock.now_mono_ns() or {
+			errors.destroy_error(err)
+			if attempted == 0 {
+				return errors.new_literal(err_invalid_config, .unavailable, 'fleet clock failed')
+			}
+			halted_cancel = true
+			status = .canceled
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .skipped_halted
+				err_val:     0
+				initialized: true
+			}
+			skip_count++
+			continue
+		}
+		if st.has_last_mono && now_ns < st.last_mono_ns {
+			if attempted == 0 {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'fleet monotonic clock regressed')
+			}
+			halted_cancel = true
+			status = .canceled
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .skipped_halted
+				err_val:     0
+				initialized: true
+			}
+			skip_count++
+			continue
+		}
+		st.last_mono_ns = now_ns
+		st.has_last_mono = true
+
+		win_ns := u64(st.cfg.rate_window)
+		mut keep := 0
+		for ti := 0; ti < st.exec_timestamps_ns.len; ti++ {
+			ts := st.exec_timestamps_ns[ti]
+			if now_ns >= ts && now_ns - ts < win_ns {
+				st.exec_timestamps_ns[keep] = ts
+				keep++
+			}
+		}
+		for st.exec_timestamps_ns.len > keep {
+			st.exec_timestamps_ns.pop()
+		}
+		if st.exec_timestamps_ns.len >= st.cfg.rate_limit_per_window {
+			halted_rate = true
+			status = .halted_rate_limit
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .skipped_rate_limited
+				err_val:     0
+				initialized: true
+			}
+			skip_count++
+			continue
+		}
+
+		if attempted == 0 {
+			if st.audit.len() >= st.cfg.audit_log.max_entries {
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet audit log capacity exceeded')
+			}
+			_ = st.cfg.audit_log.clock.now_wall() or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_invalid_config, .unavailable, 'fleet audit clock failed')
+			}
+		}
+
+		if mut dev_id := st.reg.resolve_device_id(&ctx, key) {
+			st.exec_timestamps_ns << now_ns
+			executor := st.executor
+			mtx_held = false
+			st.mtx.unlock()
+			mut apply_ok := true
+			mut apply_err_code := 0
+			executor.apply_fn(executor.self, mut ctx, &dev_id, target) or {
+				apply_err_code = errors.code_of(err)
+				errors.destroy_error(err)
+				apply_ok = false
+			}
+			st.mtx.lock()
+			mtx_held = true
+			dev_id.destroy()
+			if apply_ok {
+				outcomes << DeviceRolloutOutcome{
+					device_val:  clone_str(key)
+					kind_val:    .succeeded
+					err_val:     0
+					initialized: true
+				}
+				ok_count++
+				attempted++
+			} else {
+				outcomes << DeviceRolloutOutcome{
+					device_val:  clone_str(key)
+					kind_val:    .failed
+					err_val:     apply_err_code
+					initialized: true
+				}
+				fail_count++
+				attempted++
+			}
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			outcomes << DeviceRolloutOutcome{
+				device_val:  clone_str(key)
+				kind_val:    .failed
+				err_val:     code
+				initialized: true
+			}
+			fail_count++
+			attempted++
+		}
+
+		if attempted >= effective_min {
+			lhs := memory.checked_mul_u64(u64(fail_count), u64(1_000_000)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failure rate overflow')
+			}
+			rhs := memory.checked_mul_u64(u64(attempted), u64(policy.max_failure_rate_ppm)) or {
+				errors.destroy_error(err)
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'failure rate overflow')
+			}
+			if lhs > rhs {
+				halted_failure = true
+				status = .halted_failure_rate
+			}
+		}
+	}
+
+	detail_str := match status {
+		.completed { 'completed' }
+		.halted_failure_rate { 'halted_failure_rate' }
+		.halted_rate_limit { 'halted_rate_limit' }
+		.canceled { 'canceled' }
+		.dry_run_completed { 'dry_run_completed' }
+		.unset { 'unset' }
+	}
+	audit_outcome := if status == .completed {
+		security.DecisionEffect.allow
+	} else {
+		security.DecisionEffect.deny
+	}
+	audit_sev := if status == .completed {
+		security.AuditSeverity.notice
+	} else {
+		security.AuditSeverity.warning
+	}
+	_ = st.audit.append(security.AuditEventInput{
+		severity:      audit_sev
+		category:      'iot.fleet'
+		actor_subject: actor.subject
+		tenant_id:     st.cfg.tenant_id
+		action:        'execute_rollout'
+		resource:      group.group_id()
+		outcome:       audit_outcome
+		detail:        detail_str
+	}) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'fleet audit append failed')
+	}
+
+	ok_build = true
+	return RolloutReport{
+		id_val:      rollout_id
+		group_val:   clone_str(group.group_id())
+		group_rev:   group.revision()
+		status_val:  status
+		outcomes:    outcomes
+		ok_count:    ok_count
+		fail_count:  fail_count
+		skip_count:  skip_count
+		initialized: true
+	}
 }
 
 // health resolves group member identities via the bound Registry and aggregates iot.health.Health
 // evaluations at now, classifying missing/unreported members explicitly under unknown_count.
 pub fn (mut f Fleet) health(mut ctx bctx.Context, actor security.Principal, cap_tok capabilities.CapabilityToken, group &registry.DeviceGroup, mut monitor health.HealthMonitor, now provenance.SampleTime) !FleetHealthReport {
-	_ = f
-	_ = ctx
-	_ = actor
-	_ = cap_tok
-	_ = group
-	_ = monitor
-	_ = now
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if f.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized fleet')
+	}
+	mut st := f.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'fleet is closed')
+	}
+	authorize_locked(mut st, &ctx, actor, cap_tok, right_read)!
+	if !group.is_valid() || !now.is_valid() {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid device group or sample time')
+	}
+	if group.tenant_id() != st.cfg.tenant_id {
+		return errors.new_literal(err_tenant_mismatch, .conflict, 'device group tenant mismatch')
+	}
+	mut healthy := 0
+	mut degraded := 0
+	mut stale := 0
+	mut unknown := 0
+	mut faulty := 0
+	n := group.len()
+	for i := 0; i < n; i++ {
+		key := group.member_at(i) or { '' }
+		if mut dev_id := st.reg.resolve_device_id(&ctx, key) {
+			if h := monitor.evaluate(&dev_id, now) {
+				dev_id.destroy()
+				match h.state {
+					.healthy { healthy++ }
+					.degraded { degraded++ }
+					.stale { stale++ }
+					.faulty { faulty++ }
+					.unknown, .unset { unknown++ }
+				}
+			} else {
+				errors.destroy_error(err)
+				dev_id.destroy()
+				unknown++
+			}
+		} else {
+			errors.destroy_error(err)
+			unknown++
+		}
+	}
+	return new_fleet_health_report(st.cfg.tenant_id, group.group_id(), healthy, degraded,
+		stale, unknown, faulty)
 }
 
 // audit_len returns the count of recorded security.AuditLog entries.
@@ -383,14 +1051,23 @@ pub fn (mut f Fleet) audit_len() int {
 	if f.state == unsafe { nil } {
 		return 0
 	}
+	f.state.mtx.lock()
+	defer {
+		f.state.mtx.unlock()
+	}
 	return f.state.audit.len()
 }
 
 // audit_entry_at returns an owned copy of the security.AuditEntry at index.
 pub fn (mut f Fleet) audit_entry_at(index int) !security.AuditEntry {
-	_ = f
-	_ = index
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if f.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized fleet')
+	}
+	f.state.mtx.lock()
+	defer {
+		f.state.mtx.unlock()
+	}
+	return f.state.audit.entry_at(index)
 }
 
 // audit_head_digest returns the current SHA-256 head digest of the backing security.AuditLog.
@@ -398,13 +1075,23 @@ pub fn (mut f Fleet) audit_head_digest() inspect.Digest {
 	if f.state == unsafe { nil } {
 		return inspect.Digest{}
 	}
+	f.state.mtx.lock()
+	defer {
+		f.state.mtx.unlock()
+	}
 	return f.state.audit.head_digest()
 }
 
 // verify_audit_chain verifies full hash-chain integrity of the backing security.AuditLog.
 pub fn (mut f Fleet) verify_audit_chain() ! {
-	_ = f
-	return errors.new_literal(err_uninitialized, .unsupported, 'not implemented')
+	if f.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized fleet')
+	}
+	f.state.mtx.lock()
+	defer {
+		f.state.mtx.unlock()
+	}
+	f.state.audit.verify_chain()!
 }
 
 // close synchronizes and marks f closed idempotently.
@@ -422,5 +1109,16 @@ pub fn (mut f Fleet) destroy() {
 	if f.state == unsafe { nil } {
 		return
 	}
+	mut st := f.state
 	f.state = unsafe { nil }
+	st.mtx.lock()
+	st.closed = true
+	st.audit.destroy()
+	if st.cfg.tenant_id.len > 0 {
+		unsafe { st.cfg.tenant_id.free() }
+	}
+	unsafe { st.exec_timestamps_ns.free() }
+	st.mtx.unlock()
+	st.mtx.destroy()
+	unsafe { free(st) }
 }

@@ -29,10 +29,16 @@ CRC32C `storage.journal.Journal` persistence with deterministic crash recovery.
 ## Invariants & Honest Boundaries
 
 - **Construction-bound tenant & capability gate:** `CapabilityRegistry` is bound
-  at construction; every operation validates `ctx`, `security.Principal`,
-  `actor.tenant_id == cfg.tenant_id`, and canonical scope
+  at construction; every client-facing operation (`insert`, `get`, `replace`,
+  `update_status`, `remove`, `query`, `set_group`, `get_group`) validates `ctx`,
+  `security.Principal`, `actor.tenant_id == cfg.tenant_id`, and canonical scope
   `'/iot/registry/<tenant_id>'` with `right_read`/`right_write` (rejecting
-  foreign-store tokens and cross-tenant actors even with broad tokens).
+  foreign-store tokens and cross-tenant actors). `has_device` and
+  `resolve_device_id` are narrow trusted intra-tenant coordinator methods used
+  by construction-bound `iot.fleet`, `iot.management`, and `iot.robotfleet`.
+- **Authenticated journal storage:** `.memory_journal` and `.file_journal`
+  require a 32-byte `storage_mac_key` in `RegistryConfig` to HMAC-SHA256
+  seal/unseal every persisted `DeviceId` and reject tampered/corrupt replay.
 - **Monotonic per-key revisions across delete/reinsert:** `insert` assigns
   `last_seen_revision + 1` (starting at `1`); deleting and reinserting a key
   never resets its revision, preventing stale CAS collisions.

@@ -42,12 +42,14 @@ def extract_imports(src: str) -> list[str]:
 # - Zero imports of drift_v, vlib/log, or any upper/lateral ecosystem repo
 ALLOWED_RUNTIME_IMPORTS = {
     'iot': {
+        'base.clock',
         'base.errors',
         'observations.provenance',
         'observations.quality',
         'security',
         'security.attestation',
         'security.identity',
+        'security.primitives',
         'security.updates',
         'time',
     },
@@ -60,6 +62,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'observations.provenance',
         'security',
         'security.capabilities',
+        'security.primitives',
         'storage.journal',
         'storage.pages',
         'sync',
@@ -162,6 +165,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'observations.quality',
         'security',
         'security.capabilities',
+        'strconv',
         'sync',
         'time',
     },

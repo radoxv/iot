@@ -20,7 +20,15 @@ clock-domain freshness-checked `DeviceStatus`, and the composed `Device` record.
   `device_id_from_identity(&identity.Identity) !DeviceId`,
   `device_id_from_attestation(&identity.Identity, &attestation.AttestationResult) !DeviceId`,
   `is_authenticated()`, `require_authenticated() !`, `require_tenant(tenant_id) !`,
-  `same_device(&DeviceId) bool`, `format_canonical_into(mut dst []u8) !int`, `clone()`, `destroy()`
+  `same_device(&DeviceId) bool`, `format_canonical_into(mut dst []u8) !int`,
+  `seal_persisted_into(&primitives.Key, mut dst []u8) !int`,
+  `unseal_persisted_device_id(src []u8, &primitives.Key) !(DeviceId, int)`,
+  `clone()`, `destroy()`
+- Persisted local-storage codecs: `encode_quality_into`/`decode_quality`,
+  `encode_sample_time_into`/`decode_sample_time` (preserving clock domain
+  separation across restart), `DeviceProfile.encode_persisted_into`/
+  `decode_persisted_device_profile`, `DeviceStatus.encode_persisted_into`/
+  `decode_persisted_device_status`
 - `FirmwareVersion` (0-heap, composes `updates.SemVer` + `security_epoch`):
   `validate() !`, `compare_semver(other) int`, `compare_security_epoch(other) int`
 - `CapabilitySpec`: `validate() !`
@@ -41,7 +49,11 @@ clock-domain freshness-checked `DeviceStatus`, and the composed `Device` record.
   `require_authenticated()` or construct a `Device`. Authenticated identities
   are derived exclusively from verified `security.identity.Identity`
   (`.authenticated_credential`) or `security.identity.Identity` paired with a
-  trusted `security.attestation.AttestationResult` (`.attested_hardware`).
+  trusted `security.attestation.AttestationResult` (`.attested_hardware`; callers
+  must bind `AttestationEvidence.nonce` to the device identity/session prior to
+  appraisal). Persisted `DeviceId` rehydration requires a 256-bit HMAC-SHA256
+  `security.primitives.Key` (`seal_persisted_into` / `unseal_persisted_device_id`)
+  verified in constant time.
 - **Canonical identifiers:** `tenant_id` and `device_key` reject empty strings,
   whitespace, control bytes, path separators (`/`, `\`), wildcards (`*`, `+`,
   `#`), and `..` traversal segments.

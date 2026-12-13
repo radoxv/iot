@@ -56,16 +56,24 @@ numeric `Sample` records (`sensor_id, f64`) with sequence-range acks, whereas
 guarded retry/dead-letter transitions, and crash recovery of `.inflight` claims
 directly on `storage.journal.Journal`.
 
-**Canonical capability scopes:** all capability-gated modules publish `right_*`
-constants and canonical `/`-prefixed scope builders (`security.is_canonical_path`)
-validated against a **construction-bound** `CapabilityRegistry` (never passed by
-untrusted per-operation callers):
-- `/iot/registry/<tenant_id>`
-- `/iot/provision/<tenant_id>`
-- `/iot/fleet/<tenant_id>`
-- `/iot/gateway/<tenant_id>`
-- `/iot/management/<tenant_id>/<object_id>`
-- `/iot/robotfleet/<tenant_id>/<fleet_name>`
+- **Canonical capability scopes & multi-tenant registry isolation:** all
+  capability-gated modules publish `right_*` constants and canonical `/`-prefixed
+  scope builders (`security.is_canonical_path`) validated against a
+  **construction-bound** `CapabilityRegistry` (never passed by untrusted
+  per-operation callers):
+  - `/iot/registry/<tenant_id>`
+  - `/iot/provision/<tenant_id>`
+  - `/iot/fleet/<tenant_id>`
+  - `/iot/gateway/<tenant_id>`
+  - `/iot/management/<tenant_id>/<object_id>`
+  - `/iot/robotfleet/<tenant_id>/<fleet_name>`
+
+  *Boundary note:* because `security.capabilities.CapabilityRegistry.check`
+  (`v0.1.0`) validates store identity, expiry, revocation, rights, and canonical
+  path containment without comparing `CapNode.tenant_id`, multi-tenant deployments
+  sharing one `CapabilityRegistry` must never issue root `'/'` or cross-tenant
+  prefix tokens (bind every token strictly under `/iot/<module>/<tenant_id>`,
+  or isolate one `CapabilityRegistry` per tenant).
 
 ## 3. Honest Architectural Boundaries
 
