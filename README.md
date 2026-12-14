@@ -159,21 +159,22 @@ and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (11 contracts / 110
 cases, all owner-approved).
 
 ```sh
-V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate
-make package                                  # reproducible source archive and SHA256SUMS in .build/dist
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check     # local verification gate (excludes TSan)
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check-ci  # Linux CI parity (runs make check && make tsan)
+make package                                   # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
 <details>
 <summary>Individual verification targets</summary>
 
-`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make lint`, `make bridge-provenance`, `make drift-check`, and `make drift-gate`.
+`make check-imports`, `make check-docs`, `make ext-probe`, `make fmt`, `make vet`, `make test`, `make lsan`, `make tsan`, `make check-ci`, `make lint`, `make bridge-provenance`, `make drift-check`, and `make drift-gate`.
 
 </details>
 
 Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
-checks, native Linux/Windows tests, Linux ASan/LSan/UBSan checks, `vlint`, and
-DRIFT schema validation. The mutation-backed DRIFT gate runs locally and on
-protected releases.
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan and TSan checks,
+`vlint`, and DRIFT schema validation. The mutation-backed DRIFT gate runs
+locally and on protected releases.
 
 ## Community & Support
 

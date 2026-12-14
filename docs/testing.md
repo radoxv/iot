@@ -26,10 +26,18 @@ Every module carries three complementary verification layers:
 | `make vet` | `v vet` across every `.v` file including `*_test.v` and DRIFT bridge tests (nonzero on any output) |
 | `make test` | Native unit + law suites + runnable examples via `tools/test.py` |
 | `make lsan` | Every `*_test.v` and `examples/*/main.v` compiled and executed under `-gc none` GCC ASan/LSan/UBSan (0 leaks) |
+| `make tsan` | Concurrent module `*_test.v` binaries (9 mutex-bearing suites) compiled and executed under `-gc none` Linux GCC TSan (`setarch -R`, 0 races; enabled in CI via `run_tsan: true`) |
 | `make lint` | `vlint` schema v2 config check + full-tree zero-diagnostic scan (`--check-suppressions`) |
 | `make bridge-provenance` | SHA-256 verification of vendored `drift_v` bridge |
 | `make drift-check` / `make drift-gate` | DRIFT config/contract integrity and full contract + mutant gate |
+| `make check-ci` | Full Linux CI parity: `make check && make tsan` (`make check` keeps `tsan` separate so environments without Linux GCC TSan see zero drift) |
 | `v -os windows -check` | Cross-OS Windows check (plus native Windows CI runner) |
+
+For full Linux CI parity locally, run:
+
+```sh
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check-ci
+```
 
 For an opt-in [Countergreen](https://github.com/rad-ox/countergreen) test-adequacy
 replay before merge, invoke `make countergreen` with external `COUNTERGREEN_DIR`
