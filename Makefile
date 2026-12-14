@@ -18,13 +18,15 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim check check-imports check-docs ext-probe test fmt vet lsan tsan lint bridge-provenance drift-check drift-gate countergreen package clean
+.PHONY: vmod-shim check check-ci check-imports check-docs ext-probe test fmt vet lsan tsan lint bridge-provenance drift-check drift-gate countergreen package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
 	@ln -sfn '$(CURDIR)' '$(VMOD_ROOT)/iot'
 
 check: check-imports check-docs ext-probe fmt vet test lsan lint bridge-provenance drift-check drift-gate
+
+check-ci: check tsan
 
 lint:
 	@test -n '$(VLINT)' || { echo 'vlint not found in PATH' >&2; exit 2; }
