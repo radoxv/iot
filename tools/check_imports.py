@@ -122,6 +122,7 @@ ALLOWED_RUNTIME_IMPORTS = {
     },
     'iot.gateway': {
         'iot',
+        'base.clock',
         'base.context',
         'base.errors',
         'flow',

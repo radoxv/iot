@@ -24,7 +24,12 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
   `flow.BackpressurePolicy.drop_oldest`, `Gateway.ingest` explicitly destroys
   any evicted `NormalizedMessage` returned in `SendResult.evicted` and returns
   `.routed_evicted_oldest`; under `.drop_newest`, the unqueued message is
-  destroyed immediately before returning `.dropped_backpressure`.
+  destroyed immediately before returning `.dropped_backpressure`. Similarly,
+  `AdaptiveBatcher.destroy()` closes and drains every queued `MessageBatch` and
+  pending `NormalizedMessage`, and `MessageBatch.write_to_sink` borrows
+  elements to `sink.write` and destroys only the acknowledged prefix
+  `[0..wrote)` (sinks retaining acknowledged items beyond the callback must
+  clone them via `NormalizedMessage.clone()`).
 - **Provider-returned owned constructors:** external `*ProviderRef` callbacks
   construct owned return values exclusively via public constructors
   (`provision.new_verified_bootstrap`, `gateway.new_normalized_payload`,
@@ -53,7 +58,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `iot.twin` | `PropertyValue`, `Revision`, `DesiredProperty`, `ReportedProperty`, `PropertyDelta`, `TwinDiff`, `Twin` |
 | `iot.firmware` | `FirmwareRef`, `FirmwareManager` |
 | `iot.fleet` | `DeviceRolloutOutcome`, `RolloutReport`, `FleetHealthReport`, `Fleet` |
-| `iot.gateway` | `Route`, `NormalizedMessage`, `Gateway` |
+| `iot.gateway` | `Route`, `NormalizedPayload`, `NormalizedMessage`, `MessageBatch`, `Gateway`, `AdaptiveBatcher` |
 | `iot.offline` | `SpoolEntry`, `PendingBatch`, `Spool` |
 | `iot.health` | `Diagnostic`, `MaintenanceEvent`, `HealthReport`, `HealthMonitor` |
 | `iot.management` | `ProviderResponse`, `Report`, `ManagementClient` |
@@ -65,6 +70,8 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 `firmware.UpdateStatus`, `offline.Checkpoint`, `offline.DeliveryState`,
 `offline.EnqueueResult`, `offline.SpoolStats`, `health.Health`,
 `management.ObjectRef`, `gateway.RoutePolicy`, `gateway.GatewayStats`,
+`gateway.AdaptiveBatchConfig`, `gateway.BatchPushResult`,
+`gateway.BatchFlushResult`, `gateway.BatchStats`,
 `fleet.RolloutPolicy`, and all enum discriminants allocate 0 bytes.
 
 ## 2. V 0.5.3 `-gc none` Safeguards

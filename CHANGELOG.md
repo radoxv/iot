@@ -4,6 +4,23 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.0
+
+- **`iot.gateway` adaptive age-and-size batching:** add `AdaptiveBatcher`,
+  `AdaptiveBatchConfig`, `AdaptiveMode` (`.fixed`, `.aimd`), `MessageBatch`,
+  `BatchFlushReason`, `BatchPushOutcome`, `BatchFlushOutcome`,
+  `BatchPushResult`, `BatchFlushResult`, `BatchStats`,
+  `NormalizedMessage.clone()`, and `Gateway.ingest_batched` /
+  `Gateway.ingest_batched_at` wrapping `flow.Batch[NormalizedMessage]` and
+  `flow.Channel[MessageBatch]` over a bound deterministic monotonic
+  `base.clock` domain.
+  - Deterministic flush at `(count >= target_items || bytes >= max_bytes || now_ns - oldest_ns >= max_age_ns)` plus `poll_flush`, `flush_now`, `close_and_flush`, post-close `take_pending`, and overflow-checked `next_deadline_ns`, with AIMD clamping in `[min_items, max_items]`.
+  - Fail-closed validation on zero-value/`.unset` configs, oversized payloads (`err_limit_exceeded`), clock-domain mismatches (`err_clock_domain_mismatch = 140614`), monotonic clock regressions (`err_clock_regression = 140615`), and capacity/deadline/sequence overflows (`err_overflow = 140616`), with strict transactional rollback under `.fail_fast` (including two-flush pushes), cancellation-aware operation serialization under `.block`, live `inflight_messages` conservation accounting, and `MessageBatch.write_to_sink` borrow-only prefix-ack delivery.
+  - Allow `base.clock` in `iot.gateway` (`tools/check_imports.py`), add independent state-machine differential oracle tests on `ManualClock`, concurrent TSan batcher tests, and 12 new DRIFT contract cases in `iot-gateway.toml`.
+- **CI & release workflows:** align `v_deps` pins in `.github/workflows/ci.yml`
+  with the current ecosystem BOM and enable `attach_drift_evidence: true` in
+  `.github/workflows/release.yml`.
+
 ## 0.1.3
 
 - **`iot.registry` `-gc none` memory-safety fix:** borrow the existing

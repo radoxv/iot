@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "iot-gateway"
-intent = "Verify iot.gateway: bounded ingress payload budgets, flow.Channel backpressure including drop_oldest eviction ownership, capability-authorized wire.Endpoint Routes, IdentityPolicy gating, gateway-stamped identity/trust/destination metadata, and ProtocolAdapterRef quality non-upgrade enforcement."
+intent = "Verify iot.gateway: bounded ingress payload budgets, flow.Channel backpressure including drop_oldest eviction ownership, capability-authorized wire.Endpoint Routes, IdentityPolicy gating, gateway-stamped identity/trust/destination metadata, ProtocolAdapterRef quality non-upgrade enforcement, and deterministic adaptive age-and-size batching."
 
 [use]
 profile = "iot-api@1"
@@ -102,6 +102,130 @@ when.operation = "gateway_invalid_route_uri"
 then.ok = false
 then.error_code = "140601"
 then.category = "invalid_input"
+
+[cases.adaptive-batch-flush-on-item-count-and-aimd-grow]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_flush_items_aimd_grow"
+then.ok = true
+then.error_code = ""
+then.status = "size_items"
+then.int_output = 2
+then.int_secondary = 4
+then.text_output = "1,2"
+
+[cases.adaptive-batch-flush-on-byte-budget-split]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_flush_bytes_split"
+then.ok = true
+then.error_code = ""
+then.status = "size_bytes"
+then.int_output = 5
+then.int_secondary = 1
+
+[cases.adaptive-batch-flush-on-max-age-and-aimd-shrink]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_flush_age_aimd_shrink"
+then.ok = true
+then.error_code = ""
+then.status = "max_age"
+then.int_output = 1
+then.int_secondary = 3
+then.bool_output = true
+
+[cases.adaptive-batch-aimd-clamped-within-bounds]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_aimd_clamp"
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 2
+
+[cases.adaptive-batch-oversize-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_oversize_atomic"
+then.ok = false
+then.error_code = "140608"
+then.category = "limit_exceeded"
+then.int_output = 1
+then.int_secondary = 2
+
+[cases.adaptive-batch-clock-domain-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_clock_domain_mismatch"
+then.ok = false
+then.error_code = "140614"
+then.category = "invalid_input"
+then.int_output = 1
+
+[cases.adaptive-batch-clock-regression-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_clock_regression"
+then.ok = false
+then.error_code = "140615"
+then.category = "invalid_input"
+then.int_output = 1
+
+[cases.adaptive-batch-deadline-overflow-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_deadline_overflow"
+then.ok = false
+then.error_code = "140616"
+then.category = "invalid_input"
+then.bool_output = false
+then.int_output = 1
+
+[cases.adaptive-batch-backpressure-fail-fast-rolls-back]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_backpressure_rollback"
+then.ok = false
+then.error_code = "140606"
+then.category = "limit_exceeded"
+then.int_output = 1
+then.int_secondary = 2
+then.text_output = "5"
+
+[cases.adaptive-batch-two-flush-fail-fast-atomic-rollback]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_two_flush_atomic_rollback"
+then.ok = false
+then.error_code = "140606"
+then.category = "limit_exceeded"
+then.int_output = 1
+then.int_secondary = 0
+then.bool_output = false
+
+[cases.adaptive-batch-drop-oldest-evicts-and-conserves]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_drop_oldest_conservation"
+then.ok = true
+then.error_code = ""
+then.status = "flushed_evicted_oldest"
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.adaptive-batch-ingest-preserves-quality-and-conservation]
+at = ["unit"]
+writes = []
+when.operation = "gateway_batch_ingest_quality_and_conservation"
+then.ok = true
+then.error_code = ""
+then.status = "close"
+then.int_output = 2
+then.int_secondary = 140607
+then.bool_output = true
+then.text_output = "tenant-acme|pump-01|r-1|mqtts://broker.acme.test:8883/v1|uncertain|clamped"
 
 [approval]
 behavior_ref = "dr2b:9f17a22e0be6"
