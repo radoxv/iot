@@ -96,6 +96,20 @@ predicates.
 - **Bounded Backpressure & Stamped Identity:** inflight depth never exceeds
   `max_inflight`; `Gateway` itself stamps authorized route, destination URI,
   and full `DeviceId`/`IdentityTrust` onto every `NormalizedMessage`.
+- **Adaptive Age/Size Batch Conservation & AIMD Clamp Law:** against an
+  independent reference state-machine oracle on `ManualClock` across bursty,
+  trickle, `min_items == 1` shrink-then-grow, boundary-size, oversize,
+  clock-error, and backpressure-rollback schedules, `accepted_messages ==
+  delivered_messages + pending_items + inflight_messages + ready_messages +
+  dropped_newest_messages + evicted_oldest_messages` holds at every step,
+  every rejected `.fail_fast` operation preserves a bit-identical pre/post
+  state snapshot (except the designated rejection counter), delivered messages
+  preserve strict FIFO sequence order with zero duplicates or silent drops,
+  every emitted `MessageBatch` satisfies `1 <= len <= max_items` and
+  `bytes <= max_bytes`, `target_items` stays strictly clamped in
+  `[min_items, max_items]`, and age expiration uses overflow-free
+  `now_ns - oldest_ns >= max_age_ns` with `next_deadline_ns()` failing closed
+  on `u64` overflow.
 
 ## 8. `iot.offline`
 

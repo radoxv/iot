@@ -12,7 +12,7 @@ clock-domain freshness-checked `DeviceStatus`, and the composed `Device` record.
 
 ## Key Types & Signatures
 
-- `pub const version = '0.1.3'`
+- `pub const version = '0.2.0'`
 - `pub const persisted_monotonic_domain_mask = u64(3) << 62`,
   `pub const persisted_monotonic_local_clock_id = u64(1) << 62`,
   `pub const persisted_monotonic_manual_prefix = u64(1) << 63`

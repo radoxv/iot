@@ -5,6 +5,7 @@
 // Layer 1: imports iot.
 module gateway
 
+import base.clock
 import base.context as bctx
 import base.errors
 import flow
@@ -30,6 +31,9 @@ pub const err_canceled = 140610
 pub const err_deadline_exceeded = 140611
 pub const err_adapter_failed = 140612
 pub const err_not_found = 140613
+pub const err_clock_domain_mismatch = 140614
+pub const err_clock_regression = 140615
+pub const err_overflow = 140616
 
 // Capability rights required for Gateway route management.
 pub const right_write = capabilities.right_write
@@ -336,6 +340,24 @@ pub fn (m &NormalizedMessage) sequence() u64 {
 	return m.seq_val
 }
 
+// clone returns an independent owned copy of m (or an invalid zero value if m is uninitialized).
+pub fn (m &NormalizedMessage) clone() NormalizedMessage {
+	if !m.initialized {
+		return NormalizedMessage{}
+	}
+	return NormalizedMessage{
+		route_val:   clone_str(m.route_val)
+		dest_val:    clone_str(m.dest_val)
+		dev_id:      m.dev_id.clone()
+		topic_val:   clone_str(m.topic_val)
+		payload:     clone_bytes(m.payload)
+		obs_at:      m.obs_at
+		qual_val:    m.qual_val
+		seq_val:     m.seq_val
+		initialized: true
+	}
+}
+
 // destroy releases owned strings, DeviceId, and payload bytes idempotently under -gc none.
 pub fn (mut m NormalizedMessage) destroy() {
 	if !m.initialized {
@@ -640,10 +662,7 @@ pub fn (mut g Gateway) route_count() int {
 	return n
 }
 
-// ingest validates budgets, matches an authorized Route, runs ProtocolAdapterRef without holding
-// the gateway mutex across blocking channel sends, enforces quality non-upgrade, stamps identity
-// and route metadata, and enqueues under flow.BackpressurePolicy.
-pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !IngressOutcome {
+fn (mut g Gateway) prepare_normalized_message(mut ctx bctx.Context, env &IngressEnvelope) !NormalizedMessage {
 	if g.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized gateway')
 	}
@@ -673,7 +692,7 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 		}
 	}
 	if best_idx < 0 {
-		st.rejected_unauthorized++
+		st.rejected_unauthorized = sat_add_u64(st.rejected_unauthorized, 1)
 		st.mtx.unlock()
 		return errors.new_literal(err_route_denied, .conflict, 'no authorized route matches ingress envelope')
 	}
@@ -684,13 +703,17 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 	}
 	if matched.policy_val.identity_policy == .authenticated_only
 		&& !env.device_id.is_authenticated() {
-		st.rejected_unauthorized++
+		st.rejected_unauthorized = sat_add_u64(st.rejected_unauthorized, 1)
 		st.mtx.unlock()
 		return errors.new_literal(err_unauthorized, .conflict, 'route requires authenticated device identity')
 	}
 	adapter := st.adapters[env.protocol] or {
 		st.mtx.unlock()
 		return errors.new_literal(err_not_found, .not_found, 'protocol adapter not registered')
+	}
+	if st.next_seq == max_u64 {
+		st.mtx.unlock()
+		return errors.new_literal(err_overflow, .invalid_input, 'gateway sequence overflow')
 	}
 	route_id := clone_str(matched.route_id_val)
 	dest_uri := clone_str(matched.dest_uri_val)
@@ -730,7 +753,7 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 		free_str_only(route_id)
 		free_str_only(dest_uri)
 		st.mtx.lock()
-		st.rejected_quality++
+		st.rejected_quality = sat_add_u64(st.rejected_quality, 1)
 		st.mtx.unlock()
 		return errors.new_literal(err_quality_upgrade_forbidden, .invalid_input, 'adapter attempted quality upgrade or flag strip')
 	}
@@ -740,7 +763,7 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 		free_str_only(dest_uri)
 		errors.destroy_error(err)
 		st.mtx.lock()
-		st.rejected_quality++
+		st.rejected_quality = sat_add_u64(st.rejected_quality, 1)
 		st.mtx.unlock()
 		return errors.new_literal(err_quality_upgrade_forbidden, .invalid_input, 'invalid quality usability policy')
 	}
@@ -749,13 +772,12 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 		free_str_only(route_id)
 		free_str_only(dest_uri)
 		st.mtx.lock()
-		st.rejected_quality++
+		st.rejected_quality = sat_add_u64(st.rejected_quality, 1)
 		st.mtx.unlock()
 		return errors.new_literal(err_quality_upgrade_forbidden, .invalid_input, 'normalized quality does not meet route min_usability')
 	}
 
-	payload_len := np.payload.len
-	msg := NormalizedMessage{
+	return NormalizedMessage{
 		route_val:   route_id
 		dest_val:    dest_uri
 		dev_id:      env.device_id.clone()
@@ -766,6 +788,15 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 		seq_val:     seq
 		initialized: true
 	}
+}
+
+// ingest validates budgets, matches an authorized Route, runs ProtocolAdapterRef without holding
+// the gateway mutex across blocking channel sends, enforces quality non-upgrade, stamps identity
+// and route metadata, and enqueues under flow.BackpressurePolicy.
+pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !IngressOutcome {
+	msg := g.prepare_normalized_message(mut ctx, env)!
+	payload_len := msg.payload.len
+	mut st := g.state
 
 	res := st.ch.send(mut ctx, msg) or {
 		mut m := msg
@@ -790,8 +821,8 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 	match res.status {
 		.accepted {
 			st.mtx.lock()
-			st.accepted++
-			st.routed_bytes += u64(payload_len)
+			st.accepted = sat_add_u64(st.accepted, 1)
+			st.routed_bytes = sat_add_u64(st.routed_bytes, u64(payload_len))
 			st.mtx.unlock()
 			return .routed
 		}
@@ -801,9 +832,9 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 				ev.destroy()
 			}
 			st.mtx.lock()
-			st.accepted++
-			st.evicted_oldest++
-			st.routed_bytes += u64(payload_len)
+			st.accepted = sat_add_u64(st.accepted, 1)
+			st.evicted_oldest = sat_add_u64(st.evicted_oldest, 1)
+			st.routed_bytes = sat_add_u64(st.routed_bytes, u64(payload_len))
 			st.mtx.unlock()
 			return .routed_evicted_oldest
 		}
@@ -811,7 +842,7 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 			mut m := msg
 			m.destroy()
 			st.mtx.lock()
-			st.dropped_backpressure++
+			st.dropped_backpressure = sat_add_u64(st.dropped_backpressure, 1)
 			st.mtx.unlock()
 			return .dropped_backpressure
 		}
@@ -821,6 +852,62 @@ pub fn (mut g Gateway) ingest(mut ctx bctx.Context, env &IngressEnvelope) !Ingre
 			return errors.new_literal(err_invalid_input, .internal, 'unexpected channel send status')
 		}
 	}
+}
+
+// ingest_batched validates, normalizes, and stamps env identically to ingest, then pushes
+// the resulting NormalizedMessage into batcher using batcher's bound monotonic clock.
+//
+// Accounting & ordering notes: GatewayStats.accepted and routed_bytes record messages handed
+// to batcher (batch-level drops/evictions under .drop_newest/.drop_oldest are reported in
+// batcher.stats()). Message sequence numbers are reserved at route admission prior to
+// external adapter execution, so concurrent producers may hand off out of reservation order.
+pub fn (mut g Gateway) ingest_batched(mut ctx bctx.Context, env &IngressEnvelope, mut batcher AdaptiveBatcher) !BatchPushResult {
+	if g.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized gateway')
+	}
+	if !batcher.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized adaptive batcher')
+	}
+	mut msg := g.prepare_normalized_message(mut ctx, env)!
+	payload_len := msg.payload.len
+	res := batcher.push(mut ctx, mut msg) or {
+		msg.destroy()
+		return err
+	}
+	mut st := g.state
+	st.mtx.lock()
+	st.accepted = sat_add_u64(st.accepted, 1)
+	st.routed_bytes = sat_add_u64(st.routed_bytes, u64(payload_len))
+	st.mtx.unlock()
+	return res
+}
+
+// ingest_batched_at validates, normalizes, and stamps env identically to ingest, then pushes
+// the resulting NormalizedMessage into batcher at explicit monotonic Instant now.
+//
+// Performs a fast prevalidation of now (domain and current monotonicity) before invoking the
+// external adapter; authoritative serialized monotonicity is enforced inside batcher.push_at
+// (concurrent callers capturing instants out of order may still fail push_at after adapter execution).
+pub fn (mut g Gateway) ingest_batched_at(mut ctx bctx.Context, env &IngressEnvelope, mut batcher AdaptiveBatcher, now clock.Instant) !BatchPushResult {
+	if g.state == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized gateway')
+	}
+	if !batcher.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized adaptive batcher')
+	}
+	batcher.check_instant(now)!
+	mut msg := g.prepare_normalized_message(mut ctx, env)!
+	payload_len := msg.payload.len
+	res := batcher.push_at(mut ctx, mut msg, now) or {
+		msg.destroy()
+		return err
+	}
+	mut st := g.state
+	st.mtx.lock()
+	st.accepted = sat_add_u64(st.accepted, 1)
+	st.routed_bytes = sat_add_u64(st.routed_bytes, u64(payload_len))
+	st.mtx.unlock()
+	return res
 }
 
 // try_receive drains the next gateway-stamped NormalizedMessage without blocking.

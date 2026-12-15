@@ -127,6 +127,28 @@ fn quality_status_str(s quality.Status) string {
 	}
 }
 
+fn push_outcome_str(o gateway.BatchPushOutcome) string {
+	return match o {
+		.unset { 'unset' }
+		.buffered { 'buffered' }
+		.flushed { 'flushed' }
+		.flushed_evicted_oldest { 'flushed_evicted_oldest' }
+		.flushed_dropped_newest { 'flushed_dropped_newest' }
+	}
+}
+
+fn flush_reason_str(r gateway.BatchFlushReason) string {
+	return match r {
+		.unset { 'unset' }
+		.none { 'none' }
+		.size_items { 'size_items' }
+		.size_bytes { 'size_bytes' }
+		.max_age { 'max_age' }
+		.manual { 'manual' }
+		.close { 'close' }
+	}
+}
+
 fn setup_drift_gateway(bp flow.BackpressurePolicy, max_inflight int, max_payload int, mut cap_reg capabilities.CapabilityRegistry, actor security.Principal, tok capabilities.CapabilityToken, mut ast GwDriftAdapterState) !gateway.Gateway {
 	mut gw := gateway.new_gateway(gateway.GatewayConfig{
 		gateway_id:        'gw-drift'
@@ -179,6 +201,7 @@ fn run_iot_gateway_case(mut dctx drift_v.DriftContext, case_id string) ! {
 	mut status := ''
 	mut text_out := ''
 	mut int_out := i64(0)
+	mut int_secondary := i64(0)
 	mut bool_out := false
 	observed_writes := []string{}
 
@@ -515,6 +538,654 @@ fn run_iot_gateway_case(mut dctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'gateway_batch_flush_items_aimd_grow' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         6
+				initial_items:     2
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .aimd
+				grow_step:         2
+				shrink_divisor:    2
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env1 := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/1'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			env2 := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/2'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env1, mut batcher)!
+			res2 := gw.ingest_batched(mut ctx, &env2, mut batcher)!
+			mut mb, got := batcher.try_receive_batch()!
+			assert got
+			defer {
+				mb.destroy()
+			}
+			mut m0 := mb.at(0)!
+			mut m1 := mb.at(1)!
+			defer {
+				m0.destroy()
+				m1.destroy()
+			}
+			status = flush_reason_str(mb.reason())
+			int_out = i64(mb.len())
+			int_secondary = i64(res2.target_items)
+			text_out = '${m0.sequence()},${m1.sequence()}'
+		}
+		'gateway_batch_flush_bytes_split' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         1
+				max_items:         4
+				initial_items:     4
+				max_bytes:         8
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			mut p5 := [u8(1), 2, 3, 4, 5]
+			defer {
+				unsafe { p5.free() }
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/b'
+				payload:     p5
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			mut mb, got := batcher.try_receive_batch()!
+			assert got
+			defer {
+				mb.destroy()
+			}
+			status = flush_reason_str(mb.reason())
+			int_out = i64(mb.bytes())
+			int_secondary = i64(batcher.pending_len())
+		}
+		'gateway_batch_flush_age_aimd_shrink' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         8
+				initial_items:     6
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .aimd
+				grow_step:         2
+				shrink_divisor:    2
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/age'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			t_push := mc.monotonic_now_ns()
+			_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			dl, has_dl := batcher.next_deadline_ns()!
+			bool_out = has_dl && dl == t_push + 10_000_000
+			mc.advance(5 * time.millisecond)!
+			early := batcher.poll_flush(mut ctx)!
+			assert !early.flushed
+			mc.advance(5 * time.millisecond)!
+			due := batcher.poll_flush(mut ctx)!
+			assert due.flushed
+			mut mb, got := batcher.try_receive_batch()!
+			assert got
+			defer {
+				mb.destroy()
+			}
+			status = flush_reason_str(mb.reason())
+			int_out = i64(mb.len())
+			int_secondary = i64(due.target_items)
+		}
+		'gateway_batch_aimd_clamp' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         4
+				initial_items:     2
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .aimd
+				grow_step:         5
+				shrink_divisor:    4
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/c'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			r_grow := gw.ingest_batched(mut ctx, &env, mut batcher)!
+			int_out = i64(r_grow.target_items)
+			_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			mc.advance(10 * time.millisecond)!
+			r_shrink := batcher.poll_flush(mut ctx)!
+			int_secondary = i64(r_shrink.target_items)
+		}
+		'gateway_batch_oversize_atomic' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         4
+				initial_items:     2
+				max_bytes:         4
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env_ok := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/ok'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env_ok, mut batcher)!
+			mut big := [u8(1), 2, 3, 4, 5]
+			defer {
+				unsafe { big.free() }
+			}
+			env_big := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/big'
+				payload:     big
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			if _ := gw.ingest_batched(mut ctx, &env_big, mut batcher) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(batcher.pending_len())
+			int_secondary = i64(batcher.pending_bytes())
+		}
+		'gateway_batch_clock_domain_mismatch' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut mc2 := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000),
+				.manual)!, 1_000_000)!
+			defer {
+				mc2.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         4
+				initial_items:     2
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/dom'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched_at(mut ctx, &env, mut batcher, mc.monotonic_now()!)!
+			if _ := gw.ingest_batched_at(mut ctx, &env, mut batcher, mc2.monotonic_now()!) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(batcher.pending_len())
+		}
+		'gateway_batch_clock_regression' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         4
+				initial_items:     2
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/reg'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			t_old := mc.monotonic_now()!
+			mc.advance(1 * time.millisecond)!
+			_ = gw.ingest_batched_at(mut ctx, &env, mut batcher, mc.monotonic_now()!)!
+			if _ := gw.ingest_batched_at(mut ctx, &env, mut batcher, t_old) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(batcher.pending_len())
+		}
+		'gateway_batch_deadline_overflow' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut mc_hi := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000),
+				.manual)!, max_u64 - 10)!
+			defer {
+				mc_hi.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         4
+				initial_items:     2
+				max_bytes:         64
+				max_age_ns:        100
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc_hi.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/ovf'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			mc_hi.advance(5 * time.nanosecond)!
+			pf := batcher.poll_flush(mut ctx)!
+			bool_out = pf.flushed
+			if _, _ := batcher.next_deadline_ns() {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(batcher.pending_len())
+		}
+		'gateway_batch_backpressure_rollback' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         2
+				initial_items:     2
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 2
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/bp'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			// Fill 2 ready batches (4 msgs: seqs 1..4) + 1 pending msg (seq 5).
+			for _ in 0 .. 5 {
+				_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			}
+			if _ := gw.ingest_batched(mut ctx, &env, mut batcher) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			st := batcher.stats()
+			int_out = i64(st.pending_items)
+			int_secondary = i64(st.ready_batches)
+			// Drain one ready batch, flush pending, and verify exact retained pending seq == 5.
+			mut rb0, got_rb0 := batcher.try_receive_batch()!
+			assert got_rb0
+			rb0.destroy()
+			_ = batcher.flush_now(mut ctx)!
+			mut rb1, got_rb1 := batcher.try_receive_batch()!
+			assert got_rb1
+			rb1.destroy()
+			mut rb2, got_rb2 := batcher.try_receive_batch()!
+			assert got_rb2
+			defer {
+				rb2.destroy()
+			}
+			mut retained := rb2.at(0)!
+			defer {
+				retained.destroy()
+			}
+			text_out = '${retained.sequence()}'
+		}
+		'gateway_batch_two_flush_atomic_rollback' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         4
+				initial_items:     3
+				max_bytes:         6
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 1
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			mut p2 := [u8(1), 2]
+			mut p6 := [u8(1), 2, 3, 4, 5, 6]
+			defer {
+				unsafe {
+					p2.free()
+					p6.free()
+				}
+			}
+			env1 := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/a'
+				payload:     p2
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			env2 := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/b'
+				payload:     p6
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env1, mut batcher)!
+			if _ := gw.ingest_batched(mut ctx, &env2, mut batcher) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			st := batcher.stats()
+			int_out = i64(st.pending_items)
+			int_secondary = i64(st.ready_batches)
+			bool_out = st.flushed_batches > 0
+		}
+		'gateway_batch_drop_oldest_conservation' {
+			mut ast := GwDriftAdapterState{}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         1
+				max_items:         1
+				initial_items:     1
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 1
+				backpressure:      .drop_oldest
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			env := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/do'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env, mut batcher)!
+			r2 := gw.ingest_batched(mut ctx, &env, mut batcher)!
+			status = push_outcome_str(r2.outcome)
+			mut mb, got := batcher.try_receive_batch()!
+			assert got
+			defer {
+				mb.destroy()
+			}
+			mut m0 := mb.at(0)!
+			defer {
+				m0.destroy()
+			}
+			st := batcher.stats()
+			int_out = i64(m0.sequence())
+			int_secondary = i64(st.evicted_oldest_messages)
+			bool_out = st.accepted_messages == st.delivered_messages + st.evicted_oldest_messages
+				&& st.pending_items == 0 && st.ready_messages == 0
+		}
+		'gateway_batch_ingest_quality_and_conservation' {
+			mut ast := GwDriftAdapterState{
+				use_out_qual: true
+				out_qual:     quality.valid()
+			}
+			mut gw := setup_drift_gateway(.fail_fast, 4, 64, mut cap_reg, actor, tok, mut
+				ast)!
+			defer {
+				gw.destroy()
+			}
+			mut batcher := gateway.new_adaptive_batcher(gateway.AdaptiveBatchConfig{
+				min_items:         2
+				max_items:         4
+				initial_items:     4
+				max_bytes:         64
+				max_age_ns:        10_000_000
+				mode:              .fixed
+				grow_step:         0
+				shrink_divisor:    0
+				max_ready_batches: 4
+				backpressure:      .fail_fast
+				clock:             mc.monotonic_source()!
+			})!
+			defer {
+				batcher.destroy()
+			}
+			// Quality upgrade must fail closed.
+			env_bad_q := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/q'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.uncertain(.uncalibrated)!
+			}
+			if _ := gw.ingest_batched(mut ctx, &env_bad_q, mut batcher) {
+				assert false
+			} else {
+				int_secondary = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			// Valid + degraded messages accepted and drained via close_and_flush.
+			ast.use_out_qual = false
+			env_v := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/v'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid()
+			}
+			_ = gw.ingest_batched(mut ctx, &env_v, mut batcher)!
+			ast.use_out_qual = true
+			ast.out_qual = quality.uncertain(.uncalibrated)!.with_flags(quality.flag_clamped)!
+			env_d := gateway.IngressEnvelope{
+				device_id:   auth_id
+				protocol:    'mqtt'
+				topic:       'sensors/d'
+				payload:     payload
+				observed_at: t0
+				quality:     quality.valid_with_flags(quality.flag_clamped)!
+			}
+			_ = gw.ingest_batched(mut ctx, &env_d, mut batcher)!
+			cf := batcher.close_and_flush(mut ctx)!
+			status = flush_reason_str(cf.reason)
+			mut mb, got := batcher.try_receive_batch()!
+			assert got
+			defer {
+				mb.destroy()
+			}
+			mut m1 := mb.at(1)!
+			defer {
+				m1.destroy()
+			}
+			flag_label := if m1.quality().has_flag(quality.flag_clamped) {
+				'clamped'
+			} else {
+				'none'
+			}
+			text_out = '${m1.tenant_id()}|${m1.device_key()}|${m1.route_id()}|${m1.destination_uri()}|${quality_status_str(m1.quality().status())}|${flag_label}'
+			st := batcher.stats()
+			int_out = i64(st.delivered_messages)
+			bool_out = st.accepted_messages == st.delivered_messages && st.pending_items == 0
+				&& st.ready_messages == 0
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -527,6 +1198,7 @@ fn run_iot_gateway_case(mut dctx drift_v.DriftContext, case_id string) ! {
 	obs_map['status'] = json2.Any(status)
 	obs_map['text_output'] = json2.Any(text_out)
 	obs_map['int_output'] = json2.Any(int_out)
+	obs_map['int_secondary'] = json2.Any(int_secondary)
 	obs_map['bool_output'] = json2.Any(bool_out)
 	obs := json2.Any(obs_map).json_str()
 	defer {
@@ -556,6 +1228,18 @@ fn test_iot_gateway_contract() ! {
 		'backpressure-drop-oldest-evicts-cleanly',
 		'oversized-payload-rejected-before-adapter',
 		'route-destination-invalid-uri-rejected',
+		'adaptive-batch-flush-on-item-count-and-aimd-grow',
+		'adaptive-batch-flush-on-byte-budget-split',
+		'adaptive-batch-flush-on-max-age-and-aimd-shrink',
+		'adaptive-batch-aimd-clamped-within-bounds',
+		'adaptive-batch-oversize-rejected-atomically',
+		'adaptive-batch-clock-domain-mismatch-rejected',
+		'adaptive-batch-clock-regression-rejected-atomically',
+		'adaptive-batch-deadline-overflow-fails-closed',
+		'adaptive-batch-backpressure-fail-fast-rolls-back',
+		'adaptive-batch-two-flush-fail-fast-atomic-rollback',
+		'adaptive-batch-drop-oldest-evicts-and-conserves',
+		'adaptive-batch-ingest-preserves-quality-and-conservation',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'iot-gateway'
