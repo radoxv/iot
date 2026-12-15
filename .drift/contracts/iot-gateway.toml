@@ -228,7 +228,7 @@ then.bool_output = true
 then.text_output = "tenant-acme|pump-01|r-1|mqtts://broker.acme.test:8883/v1|uncertain|clamped"
 
 [approval]
-behavior_ref = "dr2b:9f17a22e0be6"
+behavior_ref = "dr2b:1a4f816bb413"
 assurance_ref = "dr2a:aa2315632809"
 by = "Lukasz Radkiewicz"
-at = 2026-12-12T21:59:53Z
+at = 2026-12-15T14:25:11Z
