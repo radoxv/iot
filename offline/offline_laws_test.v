@@ -3,6 +3,7 @@ module offline
 import base.clock
 import base.context as bctx
 import base.errors
+import codec
 import iot
 import observations.provenance
 import observations.quality
@@ -1025,4 +1026,287 @@ fn test_law_seq_dedup_differential_oracle_zero_exc_and_age_decisive() ! {
 		verify_seq_step(mut wa, mut oa, seq)!
 	}
 	assert oa.age_decisive_steps >= 500
+}
+
+fn verify_decoded_sdw_invariants(mut win SeqDedupWindow, input_frame []u8) ! {
+	st := win.stats()
+	assert st.window_bits >= min_seq_dedup_window_bits
+	assert st.window_bits <= max_seq_dedup_window_bits
+	assert (st.window_bits & (st.window_bits - 1)) == 0
+	assert st.max_exceptions >= 0 && st.max_exceptions <= max_seq_dedup_exceptions
+	assert st.active_exceptions >= 0 && st.active_exceptions <= st.max_exceptions
+	assert st.far_late_accepted <= st.accepted_count
+	if st.max_exceptions == 0 {
+		assert st.far_late_accepted == 0
+		assert st.active_exceptions == 0
+	}
+	if !st.has_seen {
+		assert st.highest_seq == 0 && st.window_floor == 0 && st.horizon_floor == 0
+		assert st.active_exceptions == 0
+		assert !st.has_confirmed_prefix
+		if st.epoch == 0 {
+			assert st.accepted_count == 0 && st.duplicate_count == 0 && st.too_old_count == 0
+				&& st.far_late_accepted == 0 && st.exception_evictions == 0
+		}
+	} else {
+		assert st.accepted_count > 0
+		assert st.horizon_floor <= st.window_floor
+		assert st.window_floor <= st.highest_seq
+		assert u64(st.active_exceptions) <= st.window_floor - st.horizon_floor
+		assert win.peek(st.highest_seq)!.outcome == .duplicate
+		if st.horizon_floor > 0 {
+			assert win.peek(st.horizon_floor - 1)!.outcome == .too_old
+		}
+	}
+	// Canonical re-encode must match the accepted input frame bit-for-bit!
+	enc_len := win.snapshot_encoded_len()!
+	mut buf1 := []u8{len: enc_len, cap: enc_len}
+	mut buf2 := []u8{len: enc_len, cap: enc_len}
+	defer {
+		unsafe {
+			buf1.free()
+			buf2.free()
+		}
+	}
+	n1 := win.encode_snapshot_into(mut buf1)!
+	assert n1 == enc_len
+	assert buf1 == input_frame
+	mut re := decode_seq_dedup_window(buf1)!
+	defer {
+		re.destroy()
+	}
+	n2 := re.encode_snapshot_into(mut buf2)!
+	assert n2 == enc_len
+	assert buf2 == input_frame
+	// Exercise post-decode check + advance_epoch safely (never crash/UB).
+	if st.epoch < max_u64 {
+		re.advance_epoch(st.epoch + 1)!
+		assert re.check_epoch(st.epoch + 1, 0)!.outcome == .accepted
+	}
+}
+
+// Section 8 Law 4: Untrusted SDW1 Snapshot Randomized Property Law.
+// Generates valid seed snapshots across warm-up, populated, max_u64, and post-epoch-rollover
+// regimes, then applies 400+ deterministic randomized structural & CRC-re-signed mutations to
+// headers, flags, bitmaps, exception holes, counters, and frame lengths.
+// Proves every untrusted input either fails closed with err_corrupt (0 leaks under LSan)
+// OR satisfies all SeqDedupWindow invariants and bit-exact re-encode round-trip.
+fn test_law_seq_dedup_untrusted_snapshot_randomized_property() ! {
+	// Build 4 diverse seed snapshots: empty epoch 0, warm-up, populated with holes, max_u64 rollover.
+	mut w_empty := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+		initial_epoch:  0
+	})!
+	defer {
+		w_empty.destroy()
+	}
+
+	mut w_warm := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    128
+		max_exceptions: 8
+		initial_epoch:  1
+	})!
+	defer {
+		w_warm.destroy()
+	}
+	_ = w_warm.check(0)!
+	_ = w_warm.check(5)!
+	_ = w_warm.check(31)!
+
+	mut w_holes := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 8
+		max_late_span:  100
+		initial_epoch:  3
+	})!
+	defer {
+		w_holes.destroy()
+	}
+	for s := u64(0); s <= 150; s++ {
+		if s == 20 || s == 40 || s == 60 || s == 120 {
+			continue
+		}
+		_ = w_holes.check(s)!
+	}
+	_ = w_holes.check(40)! // far-late accept
+
+	mut w_max := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+		initial_epoch:  7
+	})!
+	defer {
+		w_max.destroy()
+	}
+	_ = w_max.check(0)!
+	_ = w_max.check(max_u64)!
+	_ = w_max.check(max_u64 - 66)!
+
+	l0 := w_empty.snapshot_encoded_len()!
+	l1 := w_warm.snapshot_encoded_len()!
+	l2 := w_holes.snapshot_encoded_len()!
+	l3 := w_max.snapshot_encoded_len()!
+	mut s0 := []u8{len: l0, cap: l0}
+	mut s1 := []u8{len: l1, cap: l1}
+	mut s2 := []u8{len: l2, cap: l2}
+	mut s3 := []u8{len: l3, cap: l3}
+	defer {
+		unsafe {
+			s0.free()
+			s1.free()
+			s2.free()
+			s3.free()
+		}
+	}
+	_ = w_empty.encode_snapshot_into(mut s0)!
+	_ = w_warm.encode_snapshot_into(mut s1)!
+	_ = w_holes.encode_snapshot_into(mut s2)!
+	_ = w_max.encode_snapshot_into(mut s3)!
+
+	// Unchanged seed snapshots must ALL decode and round-trip bit-identically (non-vacuous baseline).
+	mut dec_s0 := decode_seq_dedup_window(s0)!
+	verify_decoded_sdw_invariants(mut dec_s0, s0)!
+	dec_s0.destroy()
+	mut dec_s1 := decode_seq_dedup_window(s1)!
+	verify_decoded_sdw_invariants(mut dec_s1, s1)!
+	dec_s1.destroy()
+	mut dec_s2 := decode_seq_dedup_window(s2)!
+	verify_decoded_sdw_invariants(mut dec_s2, s2)!
+	dec_s2.destroy()
+	mut dec_s3 := decode_seq_dedup_window(s3)!
+	verify_decoded_sdw_invariants(mut dec_s3, s3)!
+	dec_s3.destroy()
+
+	mut max_p := l0
+	if l1 > max_p {
+		max_p = l1
+	}
+	if l2 > max_p {
+		max_p = l2
+	}
+	if l3 > max_p {
+		max_p = l3
+	}
+	mut mut_pay := []u8{len: max_p, cap: max_p}
+	mut mut_frame := []u8{len: max_p + 16, cap: max_p + 16}
+	defer {
+		unsafe {
+			mut_pay.free()
+			mut_frame.free()
+		}
+	}
+	lim := offline_codec_limits(u64(max_p) + 128)
+	u64_offs := [16, 24, 32, 40, 48, 56, 64, 72, 80]
+	u64_vals := [u64(0), 1, 63, 64, max_u64 - 64, max_u64 - 63, max_u64 - 1, max_u64]
+	u32_offs := [8, 12, 88, 92]
+	defer {
+		unsafe {
+			(&array(&u64_offs)).free()
+			(&array(&u64_vals)).free()
+			(&array(&u32_offs)).free()
+		}
+	}
+	mut rng := u64(0xdeadbeef87654321)
+	mut rejected_count := 0
+	mut accepted_count := 0
+
+	for trial := 0; trial < 400; trial++ {
+		rng = rng * 6364136223846793005 + 1442695040888963407
+		seed_pick := int((rng >> 56) % 4)
+		src := match seed_pick {
+			0 { s0 }
+			1 { s1 }
+			2 { s2 }
+			else { s3 }
+		}
+		plen := src.len - seq_dedup_snap_frame_overhead
+		unsafe { vmemcpy(mut_pay.data, &src[12], plen) }
+
+		mode := int((rng >> 48) % 9)
+		mut frame_len := src.len
+		if mode == 0 {
+			// Raw frame corruption (flip random byte without re-signing CRC).
+			unsafe { vmemcpy(mut_frame.data, src.data, src.len) }
+			pos := int((rng >> 16) % u64(src.len))
+			mut_frame[pos] ^= u8(1 + ((rng >> 8) % 255))
+		} else if mode == 1 {
+			// Random truncation.
+			cut := int((rng >> 16) % u64(src.len))
+			unsafe { vmemcpy(mut_frame.data, src.data, cut) }
+			frame_len = cut
+		} else if mode == 2 {
+			// CRC-valid single-byte header/payload mutation.
+			pos := int((rng >> 16) % u64(plen))
+			mut_pay[pos] ^= u8(1 + ((rng >> 8) % 255))
+			frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen], .crc32c, lim)!
+		} else if mode == 3 {
+			// CRC-valid u64 field edge injection (0, 1, max_u64, max_u64-63, random).
+			off := u64_offs[int((rng >> 16) % u64(u64_offs.len))]
+			v_idx := int((rng >> 24) % u64(u64_vals.len + 1))
+			v := if v_idx < u64_vals.len { u64_vals[v_idx] } else { rng }
+			put_u64_le(mut mut_pay, off, v)
+			frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen], .crc32c, lim)!
+		} else if mode == 4 {
+			// CRC-valid u32 config/count field corruption (window_bits, max_exceptions, exc_len, word_count).
+			off := u32_offs[int((rng >> 16) % u64(u32_offs.len))]
+			v := u32((rng >> 24) & u64(0xffffffff))
+			put_u32_le_buf(mut mut_pay, off, v)
+			frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen], .crc32c, lim)!
+		} else if mode == 5 {
+			// CRC-valid bitmap word mutation.
+			w_off := seq_dedup_snap_header_len
+			if w_off + 8 <= plen {
+				put_u64_le(mut mut_pay, w_off, rng)
+			}
+			frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen], .crc32c, lim)!
+		} else if mode == 6 {
+			// CRC-valid exception hole mutation (if holes present).
+			if plen > seq_dedup_snap_header_len + 8 {
+				h_off := plen - 8
+				put_u64_le(mut mut_pay, h_off, rng)
+			} else {
+				mut_pay[6] ^= u8(1)
+			}
+			frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen], .crc32c, lim)!
+		} else if mode == 7 {
+			// CRC-valid payload length mismatch (shrink or grow payload by 1..8 bytes).
+			delta := int(1 + ((rng >> 16) % 8))
+			if (rng & 1) == 0 && plen > delta {
+				frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen - delta],
+					.crc32c, lim)!
+			} else if plen + delta <= mut_pay.len {
+				for k := 0; k < delta; k++ {
+					mut_pay[plen + k] = u8(0)
+				}
+				frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen + delta],
+					.crc32c, lim)!
+			} else {
+				frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..plen - 1], .crc32c,
+					lim)!
+			}
+		} else {
+			// Completely random CRC-valid payload bytes.
+			rlen := int(1 + ((rng >> 16) % u64(plen)))
+			for k := 0; k < rlen; k++ {
+				rng = rng * 6364136223846793005 + 1442695040888963407
+				mut_pay[k] = u8(rng >> 56)
+			}
+			frame_len = codec.encode_frame_into(mut mut_frame, mut_pay[..rlen], .crc32c, lim)!
+		}
+
+		if mut dec := decode_seq_dedup_window(mut_frame[..frame_len]) {
+			verify_decoded_sdw_invariants(mut dec, mut_frame[..frame_len])!
+			dec.destroy()
+			accepted_count++
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			assert errors.category_of(err) == .corrupt
+			errors.destroy_error(err)
+			rejected_count++
+		}
+	}
+	assert accepted_count > 0
+	assert rejected_count > 300
+	assert accepted_count + rejected_count == 400
 }

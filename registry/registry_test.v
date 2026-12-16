@@ -1323,3 +1323,105 @@ fn test_concurrent_registry_file_journal_crud_and_query_tsan() ! {
 	}
 	assert cas_re.revision() == u64(1 + w1.cas_updates + w2.cas_updates)
 }
+
+fn test_registry_revision_u64_overflow_guards() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000100), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	t0 := provenance.from_instant(mc.monotonic_now()!)!
+	clk := observe.manual_clock_ref(mc)!
+	mut cap_reg := make_cap_registry(clk)!
+	defer {
+		cap_reg.destroy()
+	}
+	tok := cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           '/iot/registry/tenant-ov'
+		tenant_id:       'tenant-ov'
+		rights:          right_read | right_write
+		expires_at_unix: 1700003600
+	})!
+	mut actor := make_test_principal('tenant-ov', 'op-ov')!
+	defer {
+		actor.destroy()
+	}
+	mut reg := open_memory(RegistryConfig{
+		tenant_id:             'tenant-ov'
+		persistence:           .memory_only
+		max_devices:           4
+		max_groups:            4
+		max_members_per_group: 4
+		max_page_size:         4
+	}, mut cap_reg)!
+	defer {
+		reg.destroy()
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut dev := iot.Device{}
+	make_test_device_into('tenant-ov', 'dev-ov', 1, 1, t0, mut dev)!
+	defer {
+		dev.destroy()
+	}
+	mut did := dev.id_clone()!
+	defer {
+		did.destroy()
+	}
+	// Saturate last_rev for dev-ov -> insert must fail closed instead of wrapping rev to 0!
+	reg.state.last_rev['dev-ov'] = max_u64
+	if _ := reg.insert(&ctx, actor, tok, &dev, 'seed', t0) {
+		assert false, 'insert at last_rev == max_u64 must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Insert normally at rev 1, then saturate record rev -> replace & update_status must fail closed!
+	reg.state.last_rev.delete('dev-ov')
+	assert reg.insert(&ctx, actor, tok, &dev, 'seed', t0)! == 1
+	reg.state.records['dev-ov'] = DeviceRecord{
+		...reg.state.records['dev-ov']
+		rev_val: max_u64
+	}
+	if _ := reg.replace(&ctx, actor, tok, &dev, max_u64, 'seed2', t0) {
+		assert false, 'replace at rev == max_u64 must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	st2 := iot.new_device_status(iot.DeviceStatusConfig{
+		connectivity:    .online
+		quality:         quality.valid()
+		observed_at:     t0
+		max_age:         30 * time.second
+		status_revision: 2
+	})!
+	if _ := reg.update_status(&ctx, actor, tok, &did, st2, max_u64, t0) {
+		assert false, 'update_status at rev == max_u64 must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	// Group revision overflow guard!
+	mut members := []string{cap: 1}
+	unsafe { members.flags.set(.noslices) }
+	members << 'dev-ov'.clone()
+	defer {
+		unsafe { members.free() }
+	}
+	mut g1 := reg.set_group(&ctx, actor, tok, 'g-ov', members, 0)!
+	g1.destroy()
+	reg.state.groups['g-ov'] = DeviceGroup{
+		...reg.state.groups['g-ov']
+		rev_val: max_u64
+	}
+	if mut g2 := reg.set_group(&ctx, actor, tok, 'g-ov', members, max_u64) {
+		g2.destroy()
+		assert false, 'set_group at rev == max_u64 must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		errors.destroy_error(err)
+	}
+}

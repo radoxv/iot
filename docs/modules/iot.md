@@ -68,8 +68,10 @@ clock-domain freshness-checked `DeviceStatus`, and the composed `Device` record.
   whitespace, control bytes, path separators (`/`, `\`), wildcards (`*`, `+`,
   `#`), and `..` traversal segments.
 - **Same-domain freshness:** `DeviceStatus.evaluate_at(now)` rejects mismatched
-  clock domains and future `observed_at > now`; when `age > max_age`, it returns
-  explicit `.stale(.expired)` quality and `.unknown` connectivity.
+  clock domains and future `observed_at > now`; when `age > max_age`, it sets
+  `.unknown` connectivity and transitions `.valid`/`.uncertain` qualities to
+  `.stale(.expired)` via `mark_stale(.expired)` while never upgrading `.unknown`
+  or `.bad` qualities.
 - **Monotonic updates & error atomicity:** `update_profile` and `update_status`
   require strictly increasing versions/revisions; rejected calls leave `Device`
   and `dst` buffers untouched.

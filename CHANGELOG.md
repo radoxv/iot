@@ -4,6 +4,13 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+- **Defensive hardening across firmware, offline, provision, twin, iot, management, and registry:**
+  - `iot.firmware`: pre-verify rollback ticket policy, source/in-session previous-slot binding, expiry, key ID, signature, and replay (running manager pre-check callbacks outside `st.mtx` and re-checking closed state) before invoking `BootloaderProviderRef.activate_fn`, mark `.recovery_required` on any post-activation `Updater.rollback` failure or concurrent close, record committed digest immediately on `Updater.install`/`Updater.rollback`, require a single journal-matching confirmed slot in `recover()`, distinguish forward completion (`.confirmed`) from trial/explicit rollback (`.rolled_back`), and clean up `bg_ctx` and owned config strings in `destroy()`.
+  - `iot.offline`: tighten `decode_seq_dedup_window` counter invariants (`far_late_accepted + bitmap_popcount <= accepted_count`, zero counters on empty epoch-0 snapshots) and word-granularity warm-up stray-bit verification; harden `Spool` journal replay to reject trailing bytes on all record types, non-monotonic/zero/`max_u64` sequences, empty keys, `drop_oldest` on terminal entries, stale `attempt_id` reuse, and `max_entries` overflow (`err_limit_exceeded`), plus live `u64` sequence/attempt/quota overflow guards.
+  - `iot.provision`: guard `enroll`/`rotate` TTL timestamp overflow checks against negative pre-1970 wall clocks (preventing signed integer overflow UB), reject stale concurrent `rotate()` interleavings with `err_conflict`, add `u64` credential/version overflow guards, and synchronize `audit_len()` under `st.mtx` with closed-state handling.
+  - `iot`: preserve `.unknown` and `.bad` qualities conservatively via `mark_stale(.expired)` in `DeviceStatus.evaluate_at` (never upgrading `.unknown` to `.stale`).
+  - `iot.twin`, `iot.management`, `iot.registry`: reorder `Twin.resolve_conflict` and `Twin.apply_concurrent_desired` so all fallible clones/merges complete before mutating live state, bound `management.parse_object_ref` to the 18-byte LwM2M maximum in O(1), and add `max_u64` revision overflow guards in `Registry`.
+
 ## 0.3.0
 
 - **`iot.offline` opt-in sliding-bitmap sequence deduplicator (`SeqDedupWindow`):**

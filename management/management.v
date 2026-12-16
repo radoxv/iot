@@ -204,7 +204,8 @@ pub fn new_object_ref(object_id u16, instance_id u16, resource_id u16, has_resou
 
 // parse_object_ref strictly parses `/<obj>/<inst>` or `/<obj>/<inst>/<res>` into a validated ObjectRef.
 pub fn parse_object_ref(path string, schema_version u32) !ObjectRef {
-	if schema_version == 0 || path == '' || path[0] != u8(`/`)
+	// Maximum valid LwM2M object path is `/65535/65535/65535` (18 bytes).
+	if schema_version == 0 || path == '' || path.len > 18 || path[0] != u8(`/`)
 		|| path[path.len - 1] == u8(`/`) {
 		return errors.new_literal(err_invalid_object_ref, .invalid_input, 'invalid lwm2m object ref path')
 	}

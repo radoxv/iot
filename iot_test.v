@@ -1032,3 +1032,37 @@ fn test_sample_time_high_bit_and_repersistence_roundtrip() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_device_status_expired_does_not_upgrade_unknown_or_bad() ! {
+	t0 := provenance.from_device_clock(1, u64(1_000_000_000))!
+	t_exp := provenance.from_device_clock(1, u64(31_000_000_001))!
+
+	// .unknown (severity 4, has_value == false) MUST NOT upgrade to .stale (severity 3) on expiry!
+	q_unk := quality.unknown(.no_data)!.with_flags(quality.flag_filtered)!
+	st_unk := new_device_status(DeviceStatusConfig{
+		connectivity:    .unknown
+		quality:         q_unk
+		observed_at:     t0
+		max_age:         30 * time.second
+		status_revision: 1
+	})!
+	eval_unk := st_unk.evaluate_at(t_exp)!
+	assert eval_unk.connectivity() == .unknown
+	assert eval_unk.quality().is_unknown()
+	assert !eval_unk.quality().is_stale()
+	assert eval_unk.quality().has_flag(quality.flag_filtered)
+
+	// .bad (severity 5) MUST remain .bad on expiry!
+	q_bad := quality.bad(.sensor_fault)!.with_flags(quality.flag_clamped)!
+	st_bad := new_device_status(DeviceStatusConfig{
+		connectivity:    .degraded
+		quality:         q_bad
+		observed_at:     t0
+		max_age:         30 * time.second
+		status_revision: 2
+	})!
+	eval_bad := st_bad.evaluate_at(t_exp)!
+	assert eval_bad.connectivity() == .unknown
+	assert eval_bad.quality().is_bad()
+	assert eval_bad.quality().has_flag(quality.flag_clamped)
+}

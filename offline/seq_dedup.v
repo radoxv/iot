@@ -1148,6 +1148,10 @@ pub fn decode_seq_dedup_window(src []u8) !SeqDedupWindow {
 		if highest_seq != 0 || horizon_floor != 0 || active_exc != 0 {
 			return errors.new_literal(err_corrupt, .corrupt, 'non-zero fields in empty seq dedup snapshot')
 		}
+		if epoch == 0 && (accepted_count != 0 || duplicate_count != 0 || too_old_count != 0
+			|| far_late_accepted != 0 || exception_evictions != 0) {
+			return errors.new_literal(err_corrupt, .corrupt, 'non-zero counters in empty epoch-0 seq dedup snapshot')
+		}
 	} else {
 		if accepted_count == 0 {
 			return errors.new_literal(err_corrupt, .corrupt, 'seen seq dedup snapshot has zero accepted_count')
@@ -1189,13 +1193,19 @@ pub fn decode_seq_dedup_window(src []u8) !SeqDedupWindow {
 		}
 		w_u64 := u64(cfg.window_bits)
 		if highest_seq < w_u64 - 1 {
-			// Verify no stray bits exist beyond highest_seq in a warm-up window.
-			mut x := highest_seq + 1
-			for x < w_u64 {
-				if seq_bitmap_get(st.words, st.bit_mask, x) {
+			// Verify no stray bits exist beyond highest_seq in a warm-up window (word-granularity).
+			hi_word := int(highest_seq >> 6)
+			hi_bit := highest_seq & 63
+			if hi_bit < 63 {
+				above_mask := ~((u64(1) << (hi_bit + 1)) - u64(1))
+				if (st.words[hi_word] & above_mask) != 0 {
 					return errors.new_literal(err_corrupt, .corrupt, 'stray bitmap bit above highest_seq in snapshot')
 				}
-				x++
+			}
+			for wi := hi_word + 1; wi < word_count; wi++ {
+				if st.words[wi] != 0 {
+					return errors.new_literal(err_corrupt, .corrupt, 'stray bitmap bit above highest_seq in snapshot')
+				}
 			}
 		}
 		wf := seq_window_floor(highest_seq, w_u64)
@@ -1203,6 +1213,9 @@ pub fn decode_seq_dedup_window(src []u8) !SeqDedupWindow {
 		min_accepted := sat_add_u64(bitmap_ones, behind_seen)
 		if accepted_count < min_accepted {
 			return errors.new_literal(err_corrupt, .corrupt, 'accepted_count below represented seen count in snapshot')
+		}
+		if accepted_count < sat_add_u64(far_late_accepted, bitmap_ones) {
+			return errors.new_literal(err_corrupt, .corrupt, 'accepted_count below far_late_accepted + bitmap popcount in snapshot')
 		}
 		mut prev_h := u64(0)
 		for i := 0; i < active_exc; i++ {

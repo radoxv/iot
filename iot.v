@@ -622,18 +622,14 @@ pub fn (s DeviceStatus) is_fresh_at(now provenance.SampleTime) !bool {
 	return age <= s.max_age_val
 }
 
-// evaluate_at evaluates freshness at now, transitioning expired statuses to .stale(.expired) and .unknown connectivity.
+// evaluate_at evaluates freshness at now, transitioning expired nominal/uncertain statuses
+// to .stale(.expired) and .unknown connectivity without upgrading .unknown or .bad qualities.
 pub fn (s DeviceStatus) evaluate_at(now provenance.SampleTime) !DeviceStatus {
 	fresh := s.is_fresh_at(now)!
 	if fresh {
 		return s
 	}
-	stale_q := quality.stale(.expired)!
-	eval_q := if s.qual_val.is_bad() {
-		quality.combine(s.qual_val, stale_q)!
-	} else {
-		stale_q.with_flags(s.qual_val.flags())!
-	}
+	eval_q := s.qual_val.mark_stale(.expired)!
 	return DeviceStatus{
 		conn_val:    .unknown
 		qual_val:    eval_q

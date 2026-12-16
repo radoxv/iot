@@ -1440,3 +1440,143 @@ fn test_concurrent_management_ops_and_close_tsan() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_lwm2m_parser_limits_integer_float_and_twin_value_bounds() ! {
+	// 1. ObjectRef exact max length (18 bytes: /65535/65535/65535) vs oversized untrusted paths.
+	max_obj := parse_object_ref('/65535/65535/65535', 1)!
+	assert max_obj.object_id == 65535 && max_obj.instance_id == 65535
+		&& max_obj.resource_id == 65535 && max_obj.has_resource
+	mut fmt_buf := []u8{len: 18, cap: 18}
+	defer {
+		unsafe { fmt_buf.free() }
+	}
+	assert max_obj.format_into(mut fmt_buf)! == 18
+
+	mut huge_path_buf := []u8{len: 1024, cap: 1024, init: u8(`1`)}
+	huge_path_buf[0] = u8(`/`)
+	huge_path := huge_path_buf.bytestr()
+	unsafe { huge_path_buf.free() }
+	defer {
+		unsafe { huge_path.free() }
+	}
+	bad_paths := [huge_path, '/65536/0/0', '/0/65536/0', '/0/0/65536', '/01/0/0', '/1/00/0', '/1/0/01',
+		'/1/0/0/', '/1//0', '/1/0/0/0', '/1/0\x00/0']
+	defer {
+		unsafe { (&array(&bad_paths)).free() }
+	}
+	for bp in bad_paths {
+		if _ := parse_object_ref(bp, 1) {
+			assert false, 'malformed object ref must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_object_ref
+			errors.destroy_error(err)
+		}
+	}
+
+	// 2. Integer and float ASCII parser boundary tests (min_i64, max_i64, overflows, extreme exponents).
+	b_max_i64 := '9223372036854775807'.bytes()
+	b_min_i64 := '-9223372036854775808'.bytes()
+	b_neg_zero_i := '-0'.bytes()
+	defer {
+		unsafe {
+			b_max_i64.free()
+			b_min_i64.free()
+			b_neg_zero_i.free()
+		}
+	}
+	assert parse_i64_ascii(b_max_i64)! == i64(9223372036854775807)
+	assert parse_i64_ascii(b_min_i64)! == i64(-9223372036854775807 - 1)
+	assert parse_i64_ascii(b_neg_zero_i)! == i64(0)
+	bad_ints := ['9223372036854775808', '-9223372036854775809', '+1', '-', '', '12a', ' 1']
+	defer {
+		unsafe { (&array(&bad_ints)).free() }
+	}
+	for bi in bad_ints {
+		mut raw := bi.bytes()
+		if _ := parse_i64_ascii(raw) {
+			unsafe { raw.free() }
+			assert false, 'invalid integer payload must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_input
+			errors.destroy_error(err)
+		}
+		unsafe { raw.free() }
+	}
+
+	b_underflow := '1e-999999999'.bytes()
+	b_neg_zero_f := '-0.0'.bytes()
+	defer {
+		unsafe {
+			b_underflow.free()
+			b_neg_zero_f.free()
+		}
+	}
+	assert parse_f64_ascii(b_underflow)! == 0.0
+	assert parse_f64_ascii(b_neg_zero_f)! == 0.0
+	bad_floats := ['1e999999999', '-1e999999999', '1e309', '.', '-.', '1e', '1e+', '1e-', '']
+	defer {
+		unsafe { (&array(&bad_floats)).free() }
+	}
+	for bf in bad_floats {
+		mut raw := bf.bytes()
+		if _ := parse_f64_ascii(raw) {
+			unsafe { raw.free() }
+			assert false, 'invalid float payload must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_input
+			errors.destroy_error(err)
+		}
+		unsafe { raw.free() }
+	}
+
+	// 3. String payload exceeding Twin.max_value_bytes fails closed without mutating Twin.
+	mut h := new_harness('tenant-acme', true, true)!
+	defer {
+		h.destroy()
+		unsafe { free(h) }
+	}
+	prov_ref := ManagementProviderRef{
+		self:       h.pctx
+		name:       'mock-lwm2m'
+		execute_fn: mock_execute_fn
+	}
+	mut client := new_management_client(ManagementConfig{
+		tenant_id:         'tenant-acme'
+		max_payload_bytes: 128
+		max_report_age:    10 * time.second
+		credential_policy: .require_active_enrollment
+	}, prov_ref, mut h.cap_reg, mut h.reg, mut h.prov)!
+	defer {
+		client.destroy()
+	}
+	mut dev_id := make_test_device_id('tenant-acme', 'sensor-01')!
+	defer {
+		dev_id.destroy()
+	}
+	mut tw := make_twin('tenant-acme', 'sensor-01')!
+	defer {
+		tw.destroy()
+	}
+	mut src := provenance.new_source('lwm2m-gw')!
+	defer {
+		src.destroy()
+	}
+	mut over_val := []u8{len: 100, cap: 100, init: u8(`z`)} // make_twin uses max_value_bytes=64
+	defer {
+		unsafe { over_val.free() }
+	}
+	unsafe { h.pctx.payload.free() }
+	h.pctx.payload = clone_bytes_noslices(over_val)
+	obj := parse_object_ref('/3303/0/5700', 1)!
+	mut rep := client.read(mut h.ctx, h.actor, h.obj_tok, &dev_id, obj, h.t0)!
+	defer {
+		rep.destroy()
+	}
+	if _ := sync_report_to_twin(&rep, mut tw, 'too_long', .string_val, src) {
+		assert false, 'payload exceeding twin max_value_bytes must fail'
+	} else {
+		assert errors.code_of(err) == twin.err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert tw.reported_count() == 0
+}

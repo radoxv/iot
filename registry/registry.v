@@ -1198,6 +1198,15 @@ pub fn (mut r Registry) insert(ctx &bctx.Context, actor security.Principal, cap_
 	}
 
 	prev_rev := st.last_rev[key] or { u64(0) }
+	if prev_rev == max_u64 {
+		st.mtx.unlock()
+		if key.len > 0 {
+			unsafe { key.free() }
+		}
+		prof.destroy()
+		id.destroy()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'device revision counter overflow')
+	}
 	new_rev := prev_rev + 1
 	mut rec := DeviceRecord{
 		id_val:      id
@@ -1351,6 +1360,15 @@ pub fn (mut r Registry) replace(ctx &bctx.Context, actor security.Principal, cap
 		id.destroy()
 		return errors.new_literal(err_conflict, .conflict, 'replace revision conflict')
 	}
+	if cur_rev == max_u64 {
+		st.mtx.unlock()
+		if key.len > 0 {
+			unsafe { key.free() }
+		}
+		prof.destroy()
+		id.destroy()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'device revision counter overflow')
+	}
 	new_rev := cur_rev + 1
 	mut rec := DeviceRecord{
 		id_val:      id
@@ -1411,6 +1429,9 @@ pub fn (mut r Registry) update_status(ctx &bctx.Context, actor security.Principa
 	cur := unsafe { &st.records[key] }
 	if expected_revision == 0 || cur.rev_val != expected_revision {
 		return errors.new_literal(err_conflict, .conflict, 'update_status revision conflict')
+	}
+	if cur.rev_val == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'device revision counter overflow')
 	}
 	new_rev := cur.rev_val + 1
 	mut rec := DeviceRecord{
@@ -1606,6 +1627,9 @@ pub fn (mut r Registry) set_group(ctx &bctx.Context, actor security.Principal, c
 		}
 	}
 
+	if exists && st.groups[group_id].rev_val == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'group revision counter overflow')
+	}
 	new_rev := if exists { st.groups[group_id].rev_val + 1 } else { u64(1) }
 	members := build_sorted_unique_keys(member_keys)
 	append_journal_group(mut st, group_id, new_rev, members) or {

@@ -1367,6 +1367,42 @@ fn (mut t Twin) apply_concurrent_desired(upd &DesiredUpdate, cur_prop &DesiredPr
 				return result_ord
 			}
 
+			// Prepare and validate all fallible clones/merges BEFORE mutating or deleting live branches.
+			mut upd_rev_copy := upd.rev_val.clone()!
+			mut upd_rev_moved := false
+			defer {
+				if !upd_rev_moved {
+					upd_rev_copy.destroy()
+				}
+			}
+			mut cur_rev_copy := Revision{}
+			mut has_cur_rev_copy := false
+			defer {
+				if has_cur_rev_copy {
+					cur_rev_copy.destroy()
+				}
+			}
+			if blist := t.desired.branches[upd.key_val] {
+				for idx, b in blist {
+					mut is_sup := false
+					for sidx in superseded {
+						if sidx == idx {
+							is_sup = true
+							break
+						}
+					}
+					if !is_sup {
+						next_key_rev.merge(&b.rev)!
+					}
+				}
+			} else {
+				cur_rev_copy = cur_krev.clone()!
+				has_cur_rev_copy = true
+				next_key_rev.merge(&cur_rev_copy)!
+			}
+			next_key_rev.merge(&upd_rev_copy)!
+
+			// Point of no return: all fallible operations have succeeded.
 			if upd.key_val in t.desired.branches {
 				mut old_list := t.desired.branches[upd.key_val]
 				for idx, mut b in old_list {
@@ -1388,14 +1424,14 @@ fn (mut t Twin) apply_concurrent_desired(upd &DesiredUpdate, cur_prop &DesiredPr
 				}
 				t.desired.branches.delete(upd.key_val)
 			} else {
-				cur_rev_copy := cur_krev.clone()!
+				has_cur_rev_copy = false
 				next_branches << CausalBranch{
 					val:    cur_prop.val.clone()
 					writer: cur_prop.writer_val
 					rev:    cur_rev_copy
 				}
 			}
-			upd_rev_copy := upd.rev_val.clone()!
+			upd_rev_moved = true
 			next_branches << CausalBranch{
 				val:    upd.val.clone()
 				writer: upd.writer_val
@@ -1403,16 +1439,13 @@ fn (mut t Twin) apply_concurrent_desired(upd &DesiredUpdate, cur_prop &DesiredPr
 			}
 
 			mut best_idx := 0
-			for idx := 0; idx < next_branches.len; idx++ {
-				next_key_rev.merge(&next_branches[idx].rev)!
-				if idx > 0 {
-					cur_best := unsafe { &next_branches[best_idx] }
-					cand := unsafe { &next_branches[idx] }
-					if cand.writer.value() > cur_best.writer.value()
-						|| (cand.writer.value() == cur_best.writer.value()
-							&& deterministic_value_tiebreak(&cand.val, &cur_best.val)) {
-						best_idx = idx
-					}
+			for idx := 1; idx < next_branches.len; idx++ {
+				cur_best := unsafe { &next_branches[best_idx] }
+				cand := unsafe { &next_branches[idx] }
+				if cand.writer.value() > cur_best.writer.value()
+					|| (cand.writer.value() == cur_best.writer.value()
+						&& deterministic_value_tiebreak(&cand.val, &cur_best.val)) {
+					best_idx = idx
 				}
 			}
 
@@ -1892,24 +1925,24 @@ pub fn (mut t Twin) resolve_conflict(key string, choose_remote bool) !u64 {
 	_ = next_des_rev.advance(t.cfg.local_replica)!
 	_ = next_key_rev.advance(t.cfg.local_replica)!
 
-	t.desired.rev.destroy()
-	t.desired.rev = next_des_rev
-	mut old_krev := t.desired.key_revs[own_key]
-	old_krev.destroy()
-	t.desired.key_revs[own_key] = next_key_rev
-
 	if choose_remote {
 		t.set_single_branch(own_key, &pc.conflict.remote_val, pc.conflict.remote_writer,
 			&next_key_rev)!
-		mut old_prop := t.desired.props[own_key]
-		old_prop.destroy()
-		t.desired.props[own_key] = DesiredProperty{
+		next_prop := DesiredProperty{
 			key_val:     own_key.clone()
 			val:         pc.conflict.remote_val.clone()
 			rev_val:     next_key_rev.local_seq()
 			writer_val:  pc.conflict.remote_writer
 			initialized: true
 		}
+		t.desired.rev.destroy()
+		t.desired.rev = next_des_rev
+		mut old_krev := t.desired.key_revs[own_key]
+		old_krev.destroy()
+		t.desired.key_revs[own_key] = next_key_rev
+		mut old_prop := t.desired.props[own_key]
+		old_prop.destroy()
+		t.desired.props[own_key] = next_prop
 	} else {
 		cur_prop := unsafe { &t.desired.props[own_key] }
 		t.set_single_branch(own_key, &cur_prop.val, cur_prop.writer_val, &next_key_rev)!
@@ -1920,6 +1953,11 @@ pub fn (mut t Twin) resolve_conflict(key string, choose_remote bool) !u64 {
 			writer_val:  cur_prop.writer_val
 			initialized: true
 		}
+		t.desired.rev.destroy()
+		t.desired.rev = next_des_rev
+		mut old_krev := t.desired.key_revs[own_key]
+		old_krev.destroy()
+		t.desired.key_revs[own_key] = next_key_rev
 		mut old_prop := t.desired.props[own_key]
 		old_prop.destroy()
 		t.desired.props[own_key] = next_prop
