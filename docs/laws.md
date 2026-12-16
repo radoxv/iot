@@ -122,6 +122,19 @@ predicates.
 - **Crash-Recovery Persistence Law:** reopening a file-backed `Spool` restores
   the exact durable `Checkpoint`, payload bytes, `SampleTime`/`Quality`,
   dedup keys, and recovers previously `.inflight` claims to `.retry_scheduled`.
+- **Sliding-Bitmap Sequence Deduplication & Horizon Parity Law:** across
+  70,000+ randomized in-order, burst-reordered, duplicate, far-late exception,
+  variable gap-jump (`gap_len == E` vs `E + 1`, verified by naive per-element
+  reference scanning for all advances `<= 100,000`), progressive near-`max_u64`
+  advancement, zero-exception, and age-decisive (`max_late_span < max_exceptions`)
+  schedules, `SeqDedupWindow` achieves 100% exact verdict, `peek`, `highest_seq`,
+  `window_floor`, `horizon_floor`, `active_exceptions`, `confirmed_prefix`, and
+  all five cumulative counter parity on every step against an independent
+  unbounded `map[u64]bool` + horizon cutoff oracle; explicit `advance_epoch`
+  transitions reset sequence state fail-closed while preserving cumulative
+  lifetime counters; and CRC32C snapshots validate structural and counter
+  invariants and recover exact state across lost trailing checkpoints via
+  idempotent WAL replay.
 
 ## 9. `iot.health`
 

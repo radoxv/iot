@@ -134,7 +134,7 @@ See [`examples/basic/main.v`](examples/basic/main.v) for JWT-authenticated
 | [Firmware](docs/modules/firmware.md) | `import iot.firmware` | Board-bound signed A/B updates (`stage_for_trial` → `confirm_boot` / `recover`) |
 | [Fleet](docs/modules/fleet.md) | `import iot.fleet` | Approval-gated, rate-limited fleet rollouts over `DeviceGroup` |
 | [Gateway](docs/modules/gateway.md) | `import iot.gateway` | Backpressure-bounded `flow.Channel` routing, adaptive age/size batching, and quality normalization |
-| [Offline](docs/modules/offline.md) | `import iot.offline` | `storage.journal` spool with dedup, attempt tracking, and atomic checkpoints |
+| [Offline](docs/modules/offline.md) | `import iot.offline` | `storage.journal` spool with dedup, attempt tracking, atomic checkpoints, and opt-in sliding-bitmap sequence dedup |
 | [Health](docs/modules/health.md) | `import iot.health` | Redacted device health diagnostics without automatic remediation commands |
 | [Management](docs/modules/management.md) | `import iot.management` | Schema-versioned LwM2M object adapters and reported-only twin sync |
 | [RobotFleet](docs/modules/robotfleet.md) | `import iot.robotfleet` | Operational fleet views gated by an external `SafetyAuthorityRef` |
@@ -155,7 +155,7 @@ See [`examples/basic/main.v`](examples/basic/main.v) for JWT-authenticated
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (11 contracts / 122
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (11 contracts / 132
 cases, owner-approved before release).
 
 ```sh

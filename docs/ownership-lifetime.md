@@ -13,7 +13,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
   (`mut ok := false; defer { if !ok { ... } }`) so rejected calls leak 0 bytes.
 - **Heap-stable mutex handles:** every synchronized single-owner container
   (`Registry`, `Provisioner`, `FirmwareManager`, `Fleet`, `Gateway`, `Spool`,
-  `HealthMonitor`, `ManagementClient`, `RobotFleetAdapter`) stores its
+  `SeqDedupWindow`, `HealthMonitor`, `ManagementClient`, `RobotFleetAdapter`) stores its
   `sync.Mutex` and mutable state in a heap-allocated `*State` struct so
   returning or moving the handle by value never copies an initialized POSIX
   `pthread_mutex_t`. `close()` synchronizes under `state.mtx`, and
@@ -59,7 +59,7 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 | `iot.firmware` | `FirmwareRef`, `FirmwareManager` |
 | `iot.fleet` | `DeviceRolloutOutcome`, `RolloutReport`, `FleetHealthReport`, `Fleet` |
 | `iot.gateway` | `Route`, `NormalizedPayload`, `NormalizedMessage`, `MessageBatch`, `Gateway`, `AdaptiveBatcher` |
-| `iot.offline` | `SpoolEntry`, `PendingBatch`, `Spool` |
+| `iot.offline` | `SpoolEntry`, `PendingBatch`, `Spool`, `SeqDedupWindow` |
 | `iot.health` | `Diagnostic`, `MaintenanceEvent`, `HealthReport`, `HealthMonitor` |
 | `iot.management` | `ProviderResponse`, `Report`, `ManagementClient` |
 | `iot.robotfleet` | `RobotRef`, `RobotSnapshot`, `ServiceStatus`, `FleetView`, `RobotFleetAdapter` |
@@ -68,7 +68,8 @@ and is designed and gated for **0 leaks** under Linux GCC ASan/LSan/UBSan
 
 `iot.FirmwareVersion`, `iot.DeviceStatus`, `firmware.PartitionInfo`,
 `firmware.UpdateStatus`, `offline.Checkpoint`, `offline.DeliveryState`,
-`offline.EnqueueResult`, `offline.SpoolStats`, `health.Health`,
+`offline.EnqueueResult`, `offline.SpoolStats`, `offline.SeqDedupConfig`,
+`offline.SeqDedupResult`, `offline.SeqDedupStats`, `health.Health`,
 `management.ObjectRef`, `gateway.RoutePolicy`, `gateway.GatewayStats`,
 `gateway.AdaptiveBatchConfig`, `gateway.BatchPushResult`,
 `gateway.BatchFlushResult`, `gateway.BatchStats`,
