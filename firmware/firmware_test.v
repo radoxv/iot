@@ -1543,3 +1543,468 @@ fn test_concurrent_firmware_lifecycle_and_status_tsan() ! {
 	assert st_re.highest_epoch == 2
 	assert st_re.active_slot == .slot_b
 }
+
+fn test_firmware_forged_expired_wrong_key_rollback_does_not_activate_slot() ! {
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut dev_id := iot.DeviceId{}
+	make_fw_test_device_id_into(clk, mut dev_id)!
+	defer {
+		dev_id.destroy()
+	}
+	mut key := make_fw_test_key()
+	defer {
+		unsafe { key.free() }
+	}
+	prov := make_fw_test_provider()!
+
+	mut art1 := 'firmware-v1.0.0'.bytes()
+	mut art2 := 'firmware-v2.0.0'.bytes()
+	defer {
+		unsafe {
+			art1.free()
+			art2.free()
+		}
+	}
+	dig1 := inspect.sha256_bytes(art1)
+	v1 := updates.SemVer{
+		major: 1
+		minor: 0
+		patch: 0
+	}
+	v2 := updates.SemVer{
+		major: 2
+		minor: 0
+		patch: 0
+	}
+	mut boot := TestBootloader{
+		slot_a: PartitionInfo{
+			slot:           .slot_a
+			state:          .active_confirmed
+			version:        v1
+			security_epoch: 1
+			digest:         dig1
+		}
+		slot_b: PartitionInfo{
+			slot:  .slot_b
+			state: .inactive
+		}
+	}
+	cfg := FirmwareConfig{
+		device_id:    dev_id
+		target_board: 'board-alpha'
+		updater:      updates.UpdaterConfig{
+			updater_id:         'upd-fw-01'
+			initial_version:    v1
+			initial_epoch:      1
+			initial_digest:     dig1
+			version_policy:     updates.VersionPolicy{
+				min_security_epoch: 1
+				min_compatible:     v1
+				rollback_mode:      .signed_rollback_ticket
+			}
+			trusted_algorithm:  .ed25519
+			trusted_public_key: key
+			trusted_key_id:     'rel-k1'
+			sig_provider:       prov
+			durability:         .memory_only
+			checksum:           .crc32c
+			recovery:           .strict_fail
+			max_journal_bytes:  65536
+			clock:              clk
+		}
+	}
+	mut mgr := open_memory(cfg, make_boot_ref(mut boot))!
+	defer {
+		mgr.destroy()
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+
+	mut fw2, mut pkg2 := make_signed_release(key, v2, 2, 'board-alpha', art2, 1700003600)!
+	defer {
+		fw2.destroy()
+		unsafe { pkg2.signature.free() }
+	}
+	_ = mgr.stage_for_trial(mut ctx, &fw2, pkg2, art2)!
+	_ = mgr.confirm_boot(mut ctx, pkg2, art2)!
+	acts_before := boot.activate_calls
+
+	// 1. Forged signature on a RollbackTicket whose target matches fallback slot_a.
+	mut orig_tkt := make_signed_ticket(key, 'tkt-forged', v2, 2, v1, 1, dig1, 1700003600)!
+	defer {
+		unsafe { orig_tkt.signature.free() }
+	}
+	mut forged_sig := clone_bytes(orig_tkt.signature)
+	defer {
+		unsafe { forged_sig.free() }
+	}
+	forged_sig[0] ^= u8(0xff)
+	bad_sig_tkt := updates.RollbackTicket{
+		...orig_tkt
+		signature: forged_sig
+	}
+	if _ := mgr.rollback(mut ctx, bad_sig_tkt) {
+		assert false, 'forged rollback ticket must fail'
+	} else {
+		assert errors.code_of(err) == err_signature_invalid
+		errors.destroy_error(err)
+	}
+	assert boot.activate_calls == acts_before
+	assert boot.slot_a.state == .inactive
+	assert boot.slot_b.state == .active_confirmed
+
+	// 2. Wrong key_id with matching fallback slot_a.
+	mut wrong_kid := make_signed_ticket(key, 'tkt-wkid', v2, 2, v1, 1, dig1, 1700003600)!
+	defer {
+		unsafe { wrong_kid.signature.free() }
+	}
+	wrong_kid_tkt := updates.RollbackTicket{
+		...wrong_kid
+		key_id: 'other-key'
+	}
+	if _ := mgr.rollback(mut ctx, wrong_kid_tkt) {
+		assert false, 'wrong key_id rollback ticket must fail'
+	} else {
+		assert errors.code_of(err) == err_signature_invalid
+		errors.destroy_error(err)
+	}
+	assert boot.activate_calls == acts_before
+	assert boot.slot_a.state == .inactive
+
+	// 3. Expired ticket with valid signature and matching fallback slot_a.
+	mut exp_tkt := make_signed_ticket(key, 'tkt-exp', v2, 2, v1, 1, dig1, 1699999999)!
+	defer {
+		unsafe { exp_tkt.signature.free() }
+	}
+	if _ := mgr.rollback(mut ctx, exp_tkt) {
+		assert false, 'expired rollback ticket must fail'
+	} else {
+		assert errors.code_of(err) == err_expired
+		errors.destroy_error(err)
+	}
+	assert boot.activate_calls == acts_before
+	assert boot.slot_a.state == .inactive
+
+	// 4. Wrong updater_id with valid signature and matching fallback slot_a.
+	mut dummy_s := [u8(1)]
+	defer {
+		unsafe { dummy_s.free() }
+	}
+	wu_base := updates.RollbackTicket{
+		updater_id:      'upd-other'
+		ticket_id:       'tkt-wu'
+		from_version:    v2
+		from_epoch:      2
+		target_version:  v1
+		target_epoch:    1
+		target_digest:   dig1
+		reason:          'wrong-upd'
+		expires_at_unix: 1700003600
+		key_id:          'rel-k1'
+		signature:       dummy_s
+	}
+	mut wu_pay := wu_base.canonical_payload()!
+	defer {
+		unsafe { wu_pay.free() }
+	}
+	mut wu_sig := fw_test_sign(key, wu_pay)!
+	defer {
+		unsafe { wu_sig.free() }
+	}
+	wu_tkt := updates.RollbackTicket{
+		...wu_base
+		signature: wu_sig
+	}
+	if _ := mgr.rollback(mut ctx, wu_tkt) {
+		assert false, 'wrong updater_id rollback ticket must fail'
+	} else {
+		assert errors.code_of(err) == err_rollback_rejected
+		errors.destroy_error(err)
+	}
+	assert boot.activate_calls == acts_before
+	assert boot.slot_a.state == .inactive
+	assert mgr.status()!.outcome == .confirmed
+
+	// 5. After a legitimate rollback (v2 -> v1, so has_prev == false), a second validly signed
+	//    ticket attempting v1 -> v2 (while slot_b still holds v2) MUST fail closed BEFORE activate_fn!
+	mut good_rb := make_signed_ticket(key, 'tkt-good-rb', v2, 2, v1, 1, dig1, 1700003600)!
+	defer {
+		unsafe { good_rb.signature.free() }
+	}
+	st_rb := mgr.rollback(mut ctx, good_rb)!
+	assert st_rb.outcome == .rolled_back
+	assert st_rb.active_slot == .slot_a
+	acts_after_rb := boot.activate_calls
+	dig2 := inspect.sha256_bytes(art2)
+	mut second_rb := make_signed_ticket(key, 'tkt-second-rb', v1, 1, v2, 2, dig2, 1700003600)!
+	defer {
+		unsafe { second_rb.signature.free() }
+	}
+	if _ := mgr.rollback(mut ctx, second_rb) {
+		assert false, 'second rollback with has_prev==false must fail'
+	} else {
+		assert errors.code_of(err) == err_rollback_rejected
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	assert boot.activate_calls == acts_after_rb
+	assert boot.slot_a.state == .active_confirmed
+	assert boot.slot_b.state == .inactive
+}
+
+fn test_firmware_confirm_failure_and_dual_active_recovery_reconciles_committed_slot() ! {
+	mut jname := 'iot_fw_confirm_crash_${os.getpid()}.jrnl'
+	jpath := build_temp_journal_path(jname)
+	unsafe { jname.free() }
+	defer {
+		if os.exists(jpath) {
+			os.rm(jpath) or { errors.destroy_error(err) }
+		}
+		unsafe { jpath.free() }
+	}
+	if os.exists(jpath) {
+		os.rm(jpath)!
+	}
+
+	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
+		1_000_000)!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut dev_id := iot.DeviceId{}
+	make_fw_test_device_id_into(clk, mut dev_id)!
+	defer {
+		dev_id.destroy()
+	}
+	mut key := make_fw_test_key()
+	defer {
+		unsafe { key.free() }
+	}
+	prov := make_fw_test_provider()!
+
+	mut art1 := 'firmware-v1.0.0'.bytes()
+	mut art2 := 'firmware-v2.0.0'.bytes()
+	defer {
+		unsafe {
+			art1.free()
+			art2.free()
+		}
+	}
+	dig1 := inspect.sha256_bytes(art1)
+	v1 := updates.SemVer{
+		major: 1
+		minor: 0
+		patch: 0
+	}
+	v2 := updates.SemVer{
+		major: 2
+		minor: 0
+		patch: 0
+	}
+	mut boot := TestBootloader{
+		slot_a: PartitionInfo{
+			slot:           .slot_a
+			state:          .active_confirmed
+			version:        v1
+			security_epoch: 1
+			digest:         dig1
+		}
+		slot_b: PartitionInfo{
+			slot:  .slot_b
+			state: .inactive
+		}
+	}
+	cfg := FirmwareConfig{
+		device_id:    dev_id
+		target_board: 'board-alpha'
+		updater:      updates.UpdaterConfig{
+			updater_id:         'upd-fw-01'
+			initial_version:    v1
+			initial_epoch:      1
+			initial_digest:     dig1
+			version_policy:     updates.VersionPolicy{
+				min_security_epoch: 1
+				min_compatible:     v1
+				rollback_mode:      .signed_rollback_ticket
+			}
+			trusted_algorithm:  .ed25519
+			trusted_public_key: key
+			trusted_key_id:     'rel-k1'
+			sig_provider:       prov
+			durability:         .fsync_data
+			checksum:           .crc32c
+			recovery:           .strict_fail
+			max_journal_bytes:  65536
+			clock:              clk
+		}
+	}
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+
+	mut fw2, mut pkg2 := make_signed_release(key, v2, 2, 'board-alpha', art2, 1700003600)!
+	defer {
+		fw2.destroy()
+		unsafe { pkg2.signature.free() }
+	}
+
+	// Case 1: updater.install commits v2, then boot.confirm_fn fails -> recover() MUST
+	// reconcile bootloader to slot_b (v2), NOT revert to slot_a (v1)!
+	mut mgr1 := open_file(jpath, cfg, make_boot_ref(mut boot))!
+	_ = mgr1.stage_for_trial(mut ctx, &fw2, pkg2, art2)!
+	boot.fail_confirm = true
+	if _ := mgr1.confirm_boot(mut ctx, pkg2, art2) {
+		mgr1.destroy()
+		assert false, 'confirm failure must return err_provider_failed'
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	boot.fail_confirm = false
+
+	// Save bootloader snapshot (slot_a active_confirmed v1, slot_b pending_trial v2) to also test crash reopen!
+	saved_sa := boot.slot_a
+	saved_sb := boot.slot_b
+
+	st_rec1 := mgr1.recover()!
+	assert st_rec1.active_slot == .slot_b
+	assert st_rec1.active_version == v2
+	assert st_rec1.outcome == .confirmed
+	assert st_rec1.rollback_count == 0
+	assert boot.slot_b.state == .active_confirmed
+	assert boot.slot_a.state == .inactive
+	mgr1.destroy()
+
+	// Case 2: Reopen file-backed manager after crash between updater.install and boot.confirm_fn.
+	boot.slot_a = saved_sa
+	boot.slot_b = saved_sb
+	mut mgr2 := open_file(jpath, cfg, make_boot_ref(mut boot))!
+	defer {
+		mgr2.destroy()
+	}
+	assert mgr2.status()!.outcome == .recovery_required
+	st_rec2 := mgr2.recover()!
+	assert st_rec2.active_slot == .slot_b
+	assert st_rec2.active_version == v2
+	assert st_rec2.outcome == .confirmed
+	assert st_rec2.rollback_count == 0
+	assert boot.slot_b.state == .active_confirmed
+
+	// Case 3: Dual active_confirmed bootloader slots must require recovery on open AND
+	// recover() must reconcile the bootloader to a single active_confirmed slot so reopen is .idle!
+	mut boot_dual := TestBootloader{
+		slot_a: PartitionInfo{
+			slot:           .slot_a
+			state:          .active_confirmed
+			version:        v1
+			security_epoch: 1
+			digest:         dig1
+		}
+		slot_b: PartitionInfo{
+			slot:           .slot_b
+			state:          .active_confirmed
+			version:        v1
+			security_epoch: 1
+			digest:         dig1
+		}
+	}
+	cfg_mem := FirmwareConfig{
+		...cfg
+		updater: updates.UpdaterConfig{
+			...cfg.updater
+			durability: .memory_only
+		}
+	}
+	mut mgr_dual := open_memory(cfg_mem, make_boot_ref(mut boot_dual))!
+	defer {
+		mgr_dual.destroy()
+	}
+	assert mgr_dual.status()!.outcome == .recovery_required
+	st_dual_rec := mgr_dual.recover()!
+	assert st_dual_rec.outcome == .confirmed
+	assert st_dual_rec.rollback_count == 0
+	assert boot_dual.confirm_calls == 1
+	assert (boot_dual.slot_a.state == .active_confirmed) != (boot_dual.slot_b.state == .active_confirmed)
+	mut mgr_dual2 := open_memory(cfg_mem, make_boot_ref(mut boot_dual))!
+	defer {
+		mgr_dual2.destroy()
+	}
+	assert mgr_dual2.status()!.outcome == .idle
+
+	// Case 4: If neither bootloader partition matches the committed release, recover() fails closed!
+	mut boot_none := TestBootloader{
+		slot_a: PartitionInfo{
+			slot:  .slot_a
+			state: .corrupt
+		}
+		slot_b: PartitionInfo{
+			slot:  .slot_b
+			state: .inactive
+		}
+	}
+	mut mgr_none := open_memory(cfg_mem, make_boot_ref(mut boot_none))!
+	defer {
+		mgr_none.destroy()
+	}
+	assert mgr_none.status()!.outcome == .recovery_required
+	if _ := mgr_none.recover() {
+		assert false, 'recover with no matching partition must fail closed'
+	} else {
+		assert errors.code_of(err) == err_recovery_required
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	assert mgr_none.status()!.outcome == .recovery_required
+
+	// Case 5: Interrupted explicit rollback (updater.rollback committed, boot.confirm_fn failed):
+	// recover() reconciles fallback slot_a with outcome == .rolled_back and rollback_count == 1 (idempotent!).
+	mut boot_irb := TestBootloader{
+		slot_a: PartitionInfo{
+			slot:           .slot_a
+			state:          .active_confirmed
+			version:        v1
+			security_epoch: 1
+			digest:         dig1
+		}
+		slot_b: PartitionInfo{
+			slot:  .slot_b
+			state: .inactive
+		}
+	}
+	mut mgr_irb := open_memory(cfg_mem, make_boot_ref(mut boot_irb))!
+	defer {
+		mgr_irb.destroy()
+	}
+	_ = mgr_irb.stage_for_trial(mut ctx, &fw2, pkg2, art2)!
+	_ = mgr_irb.confirm_boot(mut ctx, pkg2, art2)!
+	mut irb_tkt := make_signed_ticket(key, 'tkt-irb', v2, 2, v1, 1, dig1, 1700003600)!
+	defer {
+		unsafe { irb_tkt.signature.free() }
+	}
+	boot_irb.fail_confirm = true
+	if _ := mgr_irb.rollback(mut ctx, irb_tkt) {
+		assert false, 'rollback confirm failure must return err_provider_failed'
+	} else {
+		assert errors.code_of(err) == err_provider_failed
+		errors.destroy_error(err)
+	}
+	boot_irb.fail_confirm = false
+	st_irb1 := mgr_irb.recover()!
+	assert st_irb1.active_slot == .slot_a
+	assert st_irb1.active_version == v1
+	assert st_irb1.outcome == .rolled_back
+	assert st_irb1.rollback_count == 1
+	assert boot_irb.slot_a.state == .active_confirmed
+	st_irb2 := mgr_irb.recover()!
+	assert st_irb2.outcome == .rolled_back
+	assert st_irb2.rollback_count == 1
+}

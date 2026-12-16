@@ -1502,3 +1502,190 @@ fn test_concurrent_provision_enroll_rotate_verify_and_audit_tsan() ! {
 	assert w_aud.polls > 0
 	assert w_aud.saw_closed
 }
+
+struct ReentrantRotateCtx {
+mut:
+	prov         &Provisioner = unsafe { nil }
+	actor        security.Principal
+	cap_rw       capabilities.CapabilityToken
+	trigger_once bool
+	nested_ok    bool
+}
+
+fn reentrant_rot_verify(_self voidptr, mut _ctx bctx.Context, tenant_id string, device_key string, _ev []u8) !VerifiedBootstrap {
+	mut ident := make_test_identity(tenant_id, device_key)!
+	mut ok := false
+	defer {
+		if !ok {
+			ident.destroy()
+		}
+	}
+	vb := new_verified_bootstrap(ident, false, attestation.AttestationResult{})!
+	ok = true
+	return vb
+}
+
+fn reentrant_rot_mint(self voidptr, mut ctx bctx.Context, _tenant_id string, device_key string, version u64, mut dst []u8) !int {
+	mut c := unsafe { &ReentrantRotateCtx(self) }
+	if c.trigger_once && version == 2 {
+		c.trigger_once = false
+		mut nested := c.prov.rotate(mut ctx, c.actor, c.cap_rw, device_key, 300)!
+		mut ncred := nested.credential_clone()
+		c.nested_ok = ncred.version() == 2
+		ncred.destroy()
+		nested.destroy()
+	}
+	if dst.len < 16 {
+		return error('dst too small')
+	}
+	for i := 0; i < 16; i++ {
+		dst[i] = u8(0x40 + u8(version) + u8(i))
+	}
+	return 16
+}
+
+struct NegRotEnv {
+mut:
+	mc      clock.ManualClock
+	red     observe.Redactor
+	cap_reg capabilities.CapabilityRegistry
+	actor   security.Principal
+	prov    Provisioner
+	ctx     bctx.Context
+}
+
+fn (mut e NegRotEnv) destroy() {
+	e.prov.destroy()
+	e.actor.destroy()
+	e.cap_reg.destroy()
+	e.red.destroy()
+	e.mc.destroy()
+	e.ctx.destroy()
+	unsafe { free(e) }
+}
+
+fn test_provision_negative_wall_clock_concurrent_rotate_conflict_and_closed_audit_len() ! {
+	// 1. Pre-1970 negative wall clock must NOT trigger signed integer overflow UB on ttl check!
+	mut rctx := &ReentrantRotateCtx{}
+	defer {
+		unsafe { free(rctx) }
+	}
+	mut env := &NegRotEnv{
+		mc:  clock.new_manual_clock(clock.from_v_time(time.unix(-100), .manual)!, 1_000_000)!
+		ctx: bctx.background()
+	}
+	defer {
+		env.destroy()
+	}
+	clk_neg := observe.manual_clock_ref(env.mc)!
+	keys := ['secret', 'token']
+	defer {
+		unsafe { (&array(&keys)).free() }
+	}
+	env.red = observe.new_redactor(observe.RedactionConfig{
+		policy:          errors.RedactionPolicy{
+			sensitive_keys: keys
+			replacement:    '[REDACTED]'
+		}
+		max_key_bytes:   64
+		max_value_bytes: 256
+		max_input_bytes: 1024
+		value_overflow:  .truncate
+	})!
+	red_ref := env.red.ref()!
+	env.cap_reg = capabilities.new_registry(capabilities.RegistryConfig{
+		max_capabilities:     16
+		max_delegation_depth: 4
+		clock:                clk_neg
+	})!
+	mut scope := scope_for_tenant('tenant-neg')!
+	defer {
+		unsafe { scope.free() }
+	}
+	cap_rw := env.cap_reg.issue_root(capabilities.CapabilitySpec{
+		scope:           scope
+		tenant_id:       'tenant-neg'
+		rights:          right_read | right_write
+		expires_at_unix: 3600
+	})!
+	env.actor = security.new_owned_principal('op-neg', 'idp.acme.test', 'tenant-neg', []string{})!
+	rctx.actor = env.actor
+	rctx.cap_rw = cap_rw
+	env.prov = new_provisioner(ProvisionerConfig{
+		tenant_id:            'tenant-neg'
+		bootstrap_mode:       .preshared_token_provider
+		max_enrollments:      8
+		max_idempotency_keys: 8
+		max_credential_bytes: 32
+		max_evidence_bytes:   32
+		max_ttl_sec:          3600
+		clock:                clk_neg
+		secret_store:         secrets.SecretStoreConfig{
+			max_secrets:             8
+			max_versions_per_secret: 8
+			max_secret_bytes:        32
+			rollback_policy:         .forbid_rollback
+			allowed_tenant:          'tenant-neg'
+			clock:                   clk_neg
+			redactor:                red_ref
+		}
+		audit_log:            security.AuditConfig{
+			max_entries:          16
+			max_identifier_bytes: 128
+			max_detail_bytes:     256
+			redactor:             red_ref
+			clock:                clk_neg
+		}
+	}, TrustProviderRef{
+		self:      voidptr(rctx)
+		name:      'reentrant-rot-prov'
+		verify_fn: reentrant_rot_verify
+		mint_fn:   reentrant_rot_mint
+	}, mut env.cap_reg)!
+	rctx.prov = &env.prov
+
+	mut ev := [u8(1), 2, 3, 4]
+	defer {
+		unsafe { ev.free() }
+	}
+	mut res := env.prov.enroll(mut env.ctx, env.actor, cap_rw, EnrollmentRequest{
+		device_key:           'dev-neg-1'
+		idempotency_key:      'idem-neg-1'
+		attestation_evidence: ev
+		ttl_sec:              600
+	})!
+	mut c1 := res.credential_clone()
+	assert c1.expires_at_unix() == 500
+	c1.destroy()
+	res.destroy()
+
+	// 2. Concurrent/interleaved rotate on same device_key while unlocked in mint_fn:
+	//    outer rotate minted for version 2 while inner rotate already committed version 2,
+	//    so outer rotate MUST fail closed with err_conflict rather than storing version-2 bytes as version 3!
+	rctx.trigger_once = true
+	if mut stale_rot := env.prov.rotate(mut env.ctx, env.actor, cap_rw, 'dev-neg-1', 600) {
+		stale_rot.destroy()
+		assert false, 'stale concurrent rotate must fail closed with err_conflict'
+	} else {
+		assert errors.code_of(err) == err_conflict
+		errors.destroy_error(err)
+	}
+	assert rctx.nested_ok
+	if v2_act := env.prov.is_credential_version_active('tenant-neg', 'dev-neg-1', 2) {
+		assert v2_act
+	} else {
+		errors.destroy_error(err)
+		assert false
+	}
+	if v3_act := env.prov.is_credential_version_active('tenant-neg', 'dev-neg-1', 3) {
+		assert !v3_act
+	} else {
+		errors.destroy_error(err)
+		assert false
+	}
+	assert env.prov.audit_len() == 2
+
+	// 3. audit_len() returns 0 after close() consistently with audit_head_digest().
+	env.prov.close()
+	assert env.prov.audit_len() == 0
+}

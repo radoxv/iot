@@ -830,7 +830,8 @@ pub fn (mut p Provisioner) enroll(mut ctx bctx.Context, actor security.Principal
 		st.mtx.unlock()
 		return errors.new_literal(err_provider_failed, .unavailable, 'provisioner clock failed')
 	}
-	if req.ttl_sec > i64(0x7fffffffffffffff) - pre_ts.unix_seconds() {
+	pre_now := pre_ts.unix_seconds()
+	if pre_now > 0 && req.ttl_sec > i64(0x7fffffffffffffff) - pre_now {
 		st.mtx.unlock()
 		return errors.new_literal(err_invalid_input, .invalid_input, 'ttl_sec overflows timestamp')
 	}
@@ -904,8 +905,11 @@ pub fn (mut p Provisioner) enroll(mut ctx bctx.Context, actor security.Principal
 		return errors.new_literal(err_provider_failed, .unavailable, 'provisioner clock failed')
 	}
 	now := now_ts.unix_seconds()
-	if req.ttl_sec > i64(0x7fffffffffffffff) - now {
+	if now > 0 && req.ttl_sec > i64(0x7fffffffffffffff) - now {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'ttl_sec overflows timestamp')
+	}
+	if st.cred_seq == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'credential sequence overflow')
 	}
 	expires_at := now + req.ttl_sec
 
@@ -1077,9 +1081,14 @@ pub fn (mut p Provisioner) rotate(mut ctx bctx.Context, actor security.Principal
 		st.mtx.unlock()
 		return errors.new_literal(err_provider_failed, .unavailable, 'provisioner clock failed')
 	}
-	if new_ttl_sec > i64(0x7fffffffffffffff) - pre_ts.unix_seconds() {
+	pre_now := pre_ts.unix_seconds()
+	if pre_now > 0 && new_ttl_sec > i64(0x7fffffffffffffff) - pre_now {
 		st.mtx.unlock()
 		return errors.new_literal(err_invalid_input, .invalid_input, 'new_ttl_sec overflows timestamp')
+	}
+	if stored.enr.has_cred && stored.enr.cred_val.ver_val == max_u64 {
+		st.mtx.unlock()
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'credential version overflow')
 	}
 	next_ver := if stored.enr.has_cred { stored.enr.cred_val.ver_val + 1 } else { u64(1) }
 	provider := st.provider
@@ -1121,13 +1130,20 @@ pub fn (mut p Provisioner) rotate(mut ctx bctx.Context, actor security.Principal
 		|| (stored2.enr.has_cred && stored2.enr.cred_val.revoked_val) {
 		return errors.new_literal(err_revoked, .conflict, 'cannot rotate revoked enrollment')
 	}
+	cur_ver2 := if stored2.enr.has_cred { stored2.enr.cred_val.ver_val } else { u64(0) }
+	if cur_ver2 == max_u64 || cur_ver2 + 1 != next_ver {
+		return errors.new_literal(err_conflict, .conflict, 'concurrent credential rotation conflict')
+	}
+	if st.cred_seq == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'credential sequence overflow')
+	}
 	prevalidate_audit_locked(st, audit_ev)!
 	now_ts := st.cfg.clock.now_wall() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_provider_failed, .unavailable, 'provisioner clock failed')
 	}
 	now := now_ts.unix_seconds()
-	if new_ttl_sec > i64(0x7fffffffffffffff) - now {
+	if now > 0 && new_ttl_sec > i64(0x7fffffffffffffff) - now {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'new_ttl_sec overflows timestamp')
 	}
 	expires_at := now + new_ttl_sec
@@ -1388,7 +1404,15 @@ pub fn (mut p Provisioner) audit_len() int {
 	if p.state == unsafe { nil } {
 		return 0
 	}
-	return p.state.audit.len()
+	mut st := p.state
+	st.mtx.lock()
+	defer {
+		st.mtx.unlock()
+	}
+	if st.closed {
+		return 0
+	}
+	return st.audit.len()
 }
 
 // audit_entry_at returns an owned copy of the hash-chained security.AuditEntry at index.

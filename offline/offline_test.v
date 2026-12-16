@@ -2708,3 +2708,774 @@ fn test_concurrent_seq_dedup_window_tsan() ! {
 	assert st.too_old_count == 0
 	assert st.has_confirmed_prefix && st.confirmed_prefix == 511
 }
+
+struct SeqEpochRaceArgs {
+mut:
+	gate           &OfflineTsanGate
+	win            &SeqDedupWindow
+	is_advancer    bool
+	accepted       int
+	too_old        int
+	mismatch_err   int
+	snapshots_ok   int
+	unexpected_err int
+}
+
+fn seq_epoch_race_worker(args &SeqEpochRaceArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	if a.is_advancer {
+		mut buf := []u8{len: 2048, cap: 2048}
+		defer {
+			unsafe { buf.free() }
+		}
+		for ep := u64(2); ep <= 16; ep++ {
+			a.win.advance_epoch(ep) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			// Sole advancer must NEVER observe err_epoch_mismatch for its newly installed epoch.
+			_ = a.win.check_epoch(ep, ep * 10) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			n := a.win.encode_snapshot_into(mut buf) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			mut dec := decode_seq_dedup_window(buf[..n]) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			dec.destroy()
+			a.snapshots_ok++
+		}
+	} else {
+		for iter := 0; iter < 64; iter++ {
+			ep := u64(1 + (iter % 18))
+			seq := u64(iter)
+			if res := a.win.check_epoch(ep, seq) {
+				match res.outcome {
+					.accepted { a.accepted++ }
+					.too_old { a.too_old++ }
+					.duplicate {}
+					.unset {
+						a.unexpected_err = err_corrupt
+						a.gate.mark_failed()
+						return
+					}
+				}
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				if code == err_epoch_mismatch {
+					a.mismatch_err++
+				} else {
+					a.unexpected_err = code
+					a.gate.mark_failed()
+					return
+				}
+			}
+			if _ := a.win.peek_epoch(ep, seq) {
+			} else {
+				code := errors.code_of(err)
+				errors.destroy_error(err)
+				if code != err_epoch_mismatch {
+					a.unexpected_err = code
+					a.gate.mark_failed()
+					return
+				}
+			}
+		}
+	}
+}
+
+fn test_seq_dedup_snapshot_counter_invariants_and_epoch_race_tsan() ! {
+	// 1. Crafted CRC-valid snapshot with far_late_accepted + bitmap_ones > accepted_count must fail!
+	mut w := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 8
+		initial_epoch:  2
+	})!
+	defer {
+		w.destroy()
+	}
+	for s := u64(0); s < 10; s++ {
+		_ = w.check(s)!
+	}
+	slen := w.snapshot_encoded_len()!
+	mut sbuf := []u8{len: slen, cap: slen}
+	mut spay := []u8{len: slen - seq_dedup_snap_frame_overhead, cap: slen - seq_dedup_snap_frame_overhead}
+	mut bad_frame := []u8{len: slen, cap: slen}
+	defer {
+		unsafe {
+			sbuf.free()
+			spay.free()
+			bad_frame.free()
+		}
+	}
+	_ = w.encode_snapshot_into(mut sbuf)!
+	snap_lim := offline_codec_limits(u64(slen) + 64)
+
+	// bitmap_ones == 10, accepted_count == 10, setting far_late_accepted == 1 -> 1 + 10 > 10 (impossible!)
+	unsafe { vmemcpy(spay.data, &sbuf[12], spay.len) }
+	put_u64_le(mut spay, 72, u64(1))
+	_ = codec.encode_frame_into(mut bad_frame, spay, .crc32c, snap_lim)!
+	if mut dec := decode_seq_dedup_window(bad_frame) {
+		dec.destroy()
+		assert false, 'far_late_accepted + bitmap_ones > accepted_count must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+
+	// 2. Empty snapshot at epoch 0 with non-zero lifetime counters must fail!
+	mut w0 := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+		initial_epoch:  0
+	})!
+	defer {
+		w0.destroy()
+	}
+	e0_len := w0.snapshot_encoded_len()!
+	mut e0_buf := []u8{len: e0_len, cap: e0_len}
+	mut e0_pay := []u8{len: e0_len - seq_dedup_snap_frame_overhead, cap: e0_len - seq_dedup_snap_frame_overhead}
+	mut e0_bad := []u8{len: e0_len, cap: e0_len}
+	defer {
+		unsafe {
+			e0_buf.free()
+			e0_pay.free()
+			e0_bad.free()
+		}
+	}
+	_ = w0.encode_snapshot_into(mut e0_buf)!
+	counter_offs := [48, 56, 64, 72, 80]
+	defer {
+		unsafe { (&array(&counter_offs)).free() }
+	}
+	for off in counter_offs {
+		unsafe { vmemcpy(e0_pay.data, &e0_buf[12], e0_pay.len) }
+		put_u64_le(mut e0_pay, off, u64(1))
+		_ = codec.encode_frame_into(mut e0_bad, e0_pay, .crc32c, snap_lim)!
+		if mut dec := decode_seq_dedup_window(e0_bad) {
+			dec.destroy()
+			assert false, 'empty epoch-0 snapshot with non-zero counter must fail'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// 3. Concurrent epoch race under TSan: advancer + 2 check_epoch/peek_epoch racers.
+	win_val := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 8
+		initial_epoch:  1
+	})!
+	mut win := &SeqDedupWindow{}
+	unsafe {
+		*win = win_val
+	}
+	defer {
+		win.destroy()
+		unsafe { free(win) }
+	}
+	mut gate := &OfflineTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut adv := &SeqEpochRaceArgs{
+		gate:        gate
+		win:         win
+		is_advancer: true
+	}
+	mut c1 := &SeqEpochRaceArgs{
+		gate:        gate
+		win:         win
+		is_advancer: false
+	}
+	mut c2 := &SeqEpochRaceArgs{
+		gate:        gate
+		win:         win
+		is_advancer: false
+	}
+	defer {
+		unsafe {
+			free(adv)
+			free(c1)
+			free(c2)
+		}
+	}
+	mut adv_j := false
+	mut c1_j := false
+	mut c2_j := false
+	ta := spawn seq_epoch_race_worker(adv)
+	tc1 := spawn seq_epoch_race_worker(c1)
+	tc2 := spawn seq_epoch_race_worker(c2)
+	defer {
+		gate.signal_stop()
+		if !adv_j {
+			ta.wait()
+		}
+		if !c1_j {
+			tc1.wait()
+		}
+		if !c2_j {
+			tc2.wait()
+		}
+	}
+	if !gate.wait_all_ready_and_go(3, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'epoch race workers failed to start')
+	}
+	ta.wait()
+	adv_j = true
+	tc1.wait()
+	c1_j = true
+	tc2.wait()
+	c2_j = true
+
+	assert adv.unexpected_err == 0
+	assert adv.snapshots_ok == 15
+	assert c1.unexpected_err == 0
+	assert c2.unexpected_err == 0
+	assert win.stats().epoch == 16
+
+	// 4. Warm-up stray-bit word-boundary test (window_bits=128, highest_seq=63 and highest_seq=64).
+	check_warmup_stray_bit(63)!
+	check_warmup_stray_bit(64)!
+}
+
+fn check_warmup_stray_bit(hi u64) ! {
+	mut ww := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    128
+		max_exceptions: 4
+	})!
+	defer {
+		ww.destroy()
+	}
+	_ = ww.check(hi)!
+	wlen := ww.snapshot_encoded_len()!
+	mut wb := []u8{len: wlen, cap: wlen}
+	mut wp := []u8{len: wlen - seq_dedup_snap_frame_overhead, cap: wlen - seq_dedup_snap_frame_overhead}
+	mut wbad := []u8{len: wlen, cap: wlen}
+	defer {
+		unsafe {
+			wb.free()
+			wp.free()
+			wbad.free()
+		}
+	}
+	_ = ww.encode_snapshot_into(mut wb)!
+	mut w_ok := decode_seq_dedup_window(wb)!
+	w_ok.destroy()
+	// Inject stray bit at hi + 1 (word 1 bit 0 for hi==63; word 1 bit 1 for hi==64) -> MUST fail!
+	unsafe { vmemcpy(wp.data, &wb[12], wp.len) }
+	stray_word := int((hi + 1) >> 6)
+	stray_bit := (hi + 1) & 63
+	w_off := seq_dedup_snap_header_len + stray_word * 8
+	cur_word := get_u64_le_buf(wp, w_off)
+	put_u64_le(mut wp, w_off, cur_word | (u64(1) << stray_bit))
+	put_u64_le(mut wp, 48, u64(10)) // keep accepted_count >= bitmap_ones so only stray-bit check triggers
+	_ = codec.encode_frame_into(mut wbad, wp, .crc32c, offline_codec_limits(u64(wlen) + 64))!
+	if mut bad_d := decode_seq_dedup_window(wbad) {
+		bad_d.destroy()
+		assert false, 'stray bit at hi+1 in warm-up window must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		assert errors.category_of(err) == .corrupt
+		errors.destroy_error(err)
+	}
+}
+
+fn append_raw_spool_record(jpath string, cfg SpoolConfig, payload []u8) ! {
+	mut j := journal.open_file(jpath, cfg.journal)!
+	defer {
+		j.destroy()
+	}
+	_ = j.append(payload)!
+	j.sync()!
+	j.close()!
+}
+
+fn test_spool_replay_corruption_trailing_bytes_seq_drop_and_attempt_id() ! {
+	tdir := os.temp_dir()
+	sep := os.path_separator
+	pid := os.getpid()
+	p_trail := '${tdir}${sep}iot_off_corr_trail_${pid}.jrnl'
+	p_seq0 := '${tdir}${sep}iot_off_corr_seq0_${pid}.jrnl'
+	p_dupseq := '${tdir}${sep}iot_off_corr_dupseq_${pid}.jrnl'
+	p_dropdl := '${tdir}${sep}iot_off_corr_dropdl_${pid}.jrnl'
+	p_att := '${tdir}${sep}iot_off_corr_att_${pid}.jrnl'
+	unsafe { tdir.free() }
+	paths := [p_trail, p_seq0, p_dupseq, p_dropdl, p_att]
+	defer {
+		for p in paths {
+			if os.exists(p) {
+				os.rm(p) or {}
+			}
+			unsafe { p.free() }
+		}
+		unsafe { (&array(&paths)).free() }
+	}
+	for p in paths {
+		if os.exists(p) {
+			os.rm(p)!
+		}
+	}
+
+	mut ctx := bctx.background()
+	defer {
+		ctx.destroy()
+	}
+	mut dev := iot.DeviceId{}
+	make_test_device_id_into('tenant-a', 'dev-corr', mut dev)!
+	defer {
+		dev.destroy()
+	}
+	t0 := make_test_sample_time(1700001100, 1100)!
+	q0 := quality.valid()
+	mut pay := [u8(`a`), `b`]
+	defer {
+		unsafe { pay.free() }
+	}
+	cfg := make_test_cfg('tenant-a', 4, 8, 1, .drop_oldest_unacked)
+	lim := offline_codec_limits(cfg.journal.max_record_bytes)
+
+	// 1. Trailing garbage byte on rec_enqueue must fail replay with err_corrupt.
+	{
+		mut s := open_file(p_trail, cfg)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		s.close()!
+		s.destroy()
+
+		mut ow := codec.new_writer(256, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		mut st_buf := []u8{len: 36, cap: 36}
+		mut q_buf := []u8{len: 6, cap: 6}
+		defer {
+			unsafe {
+				st_buf.free()
+				q_buf.free()
+			}
+		}
+		_ = iot.encode_sample_time_into(t0, mut st_buf)!
+		_ = iot.encode_quality_into(q0, mut q_buf)!
+		ow.write_u8(rec_enqueue)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(2)!
+		write_codec_string(mut ow, 'dev-corr')!
+		write_codec_string(mut ow, 'k2')!
+		ow.write_bytes(st_buf)!
+		ow.write_bytes(q_buf)!
+		ow.write_length_prefixed(pay)!
+		ow.write_u8(0xff)! // trailing garbage byte!
+		append_raw_spool_record(p_trail, cfg, ow.bytes_view())!
+
+		if mut s_bad := open_file(p_trail, cfg) {
+			s_bad.destroy()
+			assert false, 'trailing bytes in journal record must fail replay'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// 2. rec_enqueue with seq == 0 must fail replay with err_corrupt.
+	{
+		mut ow := codec.new_writer(256, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		mut st_buf := []u8{len: 36, cap: 36}
+		mut q_buf := []u8{len: 6, cap: 6}
+		defer {
+			unsafe {
+				st_buf.free()
+				q_buf.free()
+			}
+		}
+		_ = iot.encode_sample_time_into(t0, mut st_buf)!
+		_ = iot.encode_quality_into(q0, mut q_buf)!
+		ow.write_u8(rec_enqueue)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(0)! // invalid seq 0!
+		write_codec_string(mut ow, 'dev-corr')!
+		write_codec_string(mut ow, 'k0')!
+		ow.write_bytes(st_buf)!
+		ow.write_bytes(q_buf)!
+		ow.write_length_prefixed(pay)!
+		append_raw_spool_record(p_seq0, cfg, ow.bytes_view())!
+
+		if mut s_bad := open_file(p_seq0, cfg) {
+			s_bad.destroy()
+			assert false, 'seq == 0 in journal must fail replay'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// 3. Duplicate/non-monotonic seq in rec_enqueue must fail replay with err_corrupt.
+	{
+		mut s := open_file(p_dupseq, cfg)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		_ = s.enqueue(&ctx, &dev, 'k2', pay, t0, q0)!
+		s.close()!
+		s.destroy()
+
+		mut ow := codec.new_writer(256, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		mut st_buf := []u8{len: 36, cap: 36}
+		mut q_buf := []u8{len: 6, cap: 6}
+		defer {
+			unsafe {
+				st_buf.free()
+				q_buf.free()
+			}
+		}
+		_ = iot.encode_sample_time_into(t0, mut st_buf)!
+		_ = iot.encode_quality_into(q0, mut q_buf)!
+		ow.write_u8(rec_enqueue)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(1)! // duplicate/regressing seq!
+		write_codec_string(mut ow, 'dev-corr')!
+		write_codec_string(mut ow, 'k3')!
+		ow.write_bytes(st_buf)!
+		ow.write_bytes(q_buf)!
+		ow.write_length_prefixed(pay)!
+		append_raw_spool_record(p_dupseq, cfg, ow.bytes_view())!
+
+		if mut s_bad := open_file(p_dupseq, cfg) {
+			s_bad.destroy()
+			assert false, 'non-monotonic seq in journal must fail replay'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// 4. rec_drop_oldest targeting a terminal .dead_letter entry must fail replay with err_corrupt.
+	{
+		mut s := open_file(p_dropdl, cfg)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		d1 := s.mark_inflight(&ctx, 1, 100)!
+		_ = s.record_retry(&ctx, 1, d1.attempt_id, -1, 101)! // max_retries=1 -> dead_letter!
+		s.close()!
+		s.destroy()
+
+		mut ow := codec.new_writer(64, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		ow.write_u8(rec_drop_oldest)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(1)! // seq 1 is dead_letter, not active!
+		append_raw_spool_record(p_dropdl, cfg, ow.bytes_view())!
+
+		if mut s_bad := open_file(p_dropdl, cfg) {
+			s_bad.destroy()
+			assert false, 'rec_drop_oldest on terminal dead_letter must fail replay'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// 5. rec_mark_inflight reusing a stale attempt_id must fail replay with err_corrupt.
+	{
+		cfg_r3 := make_test_cfg('tenant-a', 4, 8, 3, .reject_new)
+		mut s := open_file(p_att, cfg_r3)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		d1 := s.mark_inflight(&ctx, 1, 100)!
+		_ = s.record_retry(&ctx, 1, d1.attempt_id, -2, 101)!
+		s.close()!
+		s.destroy()
+
+		mut ow := codec.new_writer(64, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		ow.write_u8(rec_mark_inflight)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(1)!
+		ow.write_u64_le(d1.attempt_id)! // reused attempt_id == 1!
+		ow.write_u32_le(2)!
+		ow.write_u64_le(102)!
+		append_raw_spool_record(p_att, cfg_r3, ow.bytes_view())!
+
+		if mut s_bad := open_file(p_att, cfg_r3) {
+			s_bad.destroy()
+			assert false, 'reused attempt_id in rec_mark_inflight must fail replay'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// 6. Live u64 sequence & attempt_id saturation guards fail closed with err_limit_exceeded.
+	{
+		mut s_ov := open_memory(cfg)!
+		defer {
+			s_ov.destroy()
+		}
+		s_ov.state.next_seq = max_u64
+		if _ := s_ov.enqueue(&ctx, &dev, 'k-ov', pay, t0, q0) {
+			assert false, 'next_seq == max_u64 must fail'
+		} else {
+			assert errors.code_of(err) == err_limit_exceeded
+			assert errors.category_of(err) == .limit_exceeded
+			errors.destroy_error(err)
+		}
+		s_ov.state.next_seq = 1
+		_ = s_ov.enqueue(&ctx, &dev, 'k-ok', pay, t0, q0)!
+		s_ov.state.next_attempt_id = max_u64
+		if _ := s_ov.mark_inflight(&ctx, 1, 10) {
+			assert false, 'next_attempt_id == max_u64 must fail'
+		} else {
+			assert errors.code_of(err) == err_limit_exceeded
+			assert errors.category_of(err) == .limit_exceeded
+			errors.destroy_error(err)
+		}
+	}
+
+	// 7. Additional replay corruption & limit checks: trailing bytes on drop/inflight/ack/retry,
+	//    seq == max_u64, empty keys, and reopening with smaller max_entries -> err_limit_exceeded.
+	tdir2 := os.temp_dir()
+	p_extra1 := '${tdir2}${sep}iot_off_corr_ex1_${pid}.jrnl'
+	p_extra2 := '${tdir2}${sep}iot_off_corr_ex2_${pid}.jrnl'
+	p_extra3 := '${tdir2}${sep}iot_off_corr_ex3_${pid}.jrnl'
+	p_extra4 := '${tdir2}${sep}iot_off_corr_ex4_${pid}.jrnl'
+	p_extra5 := '${tdir2}${sep}iot_off_corr_ex5_${pid}.jrnl'
+	p_extra6 := '${tdir2}${sep}iot_off_corr_ex6_${pid}.jrnl'
+	unsafe { tdir2.free() }
+	epaths := [p_extra1, p_extra2, p_extra3, p_extra4, p_extra5, p_extra6]
+	defer {
+		for ep in epaths {
+			if os.exists(ep) {
+				os.rm(ep) or {}
+			}
+			unsafe { ep.free() }
+		}
+		unsafe { (&array(&epaths)).free() }
+	}
+	for ep in epaths {
+		if os.exists(ep) {
+			os.rm(ep)!
+		}
+	}
+
+	// 7a. Trailing byte on rec_drop_oldest -> err_corrupt.
+	{
+		mut s := open_file(p_extra1, cfg)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		s.close()!
+		s.destroy()
+		mut ow := codec.new_writer(64, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		ow.write_u8(rec_drop_oldest)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(1)!
+		ow.write_u8(0xaa)!
+		append_raw_spool_record(p_extra1, cfg, ow.bytes_view())!
+		if mut bad := open_file(p_extra1, cfg) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+	// 7b. Trailing byte on rec_mark_inflight -> err_corrupt.
+	{
+		mut s := open_file(p_extra2, cfg)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		s.close()!
+		s.destroy()
+		mut ow := codec.new_writer(64, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		ow.write_u8(rec_mark_inflight)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(1)!
+		ow.write_u64_le(1)!
+		ow.write_u32_le(1)!
+		ow.write_u64_le(100)!
+		ow.write_u8(0xbb)!
+		append_raw_spool_record(p_extra2, cfg, ow.bytes_view())!
+		if mut bad := open_file(p_extra2, cfg) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+	// 7c. Trailing byte on rec_ack -> err_corrupt (with positive control without trailing byte).
+	{
+		mut s := open_file(p_extra3, cfg)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		d1 := s.mark_inflight(&ctx, 1, 100)!
+		jid := s.state.journal_id
+		s.close()!
+		s.destroy()
+		ck := build_checkpoint(jid, 1, 1, 0)!
+		mut ow := codec.new_writer(128, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		ow.write_u8(rec_ack)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(1)!
+		ow.write_u64_le(d1.attempt_id)!
+		ow.write_u64_le(ck.committed_seq)!
+		ow.write_u64_le(ck.acked_count)!
+		ow.write_u64_le(ck.dead_letter_count)!
+		ow.write_u32_le(ck.checksum)!
+		// Positive control: copy journal, append clean rec_ack without trailing byte -> opens cleanly!
+		raw_before := os.read_bytes(p_extra3)!
+		defer {
+			unsafe { raw_before.free() }
+		}
+		p_ctrl := '${p_extra3}.ctrl'
+		defer {
+			if os.exists(p_ctrl) {
+				os.rm(p_ctrl) or {}
+			}
+			unsafe { p_ctrl.free() }
+		}
+		write_crash_fixture(p_ctrl, raw_before)!
+		append_raw_spool_record(p_ctrl, cfg, ow.bytes_view())!
+		mut s_ctrl := open_file(p_ctrl, cfg)!
+		assert s_ctrl.delivery_state(1)!.status == .acked
+		s_ctrl.destroy()
+		// Negative case: exact same rec_ack with 1 trailing garbage byte -> err_corrupt!
+		ow.write_u8(0xcc)!
+		append_raw_spool_record(p_extra3, cfg, ow.bytes_view())!
+		if mut bad := open_file(p_extra3, cfg) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+	// 7d. Trailing byte on rec_retry -> err_corrupt (with positive control without trailing byte).
+	{
+		cfg_r2 := make_test_cfg('tenant-a', 4, 8, 2, .reject_new)
+		mut s := open_file(p_extra4, cfg_r2)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		d1 := s.mark_inflight(&ctx, 1, 100)!
+		ck := s.checkpoint()!
+		s.close()!
+		s.destroy()
+		mut ow := codec.new_writer(128, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		ow.write_u8(rec_retry)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(1)!
+		ow.write_u64_le(d1.attempt_id)!
+		ow.write_u8(u8(DeliveryStatus.retry_scheduled))!
+		ow.write_i32(i32(-5))!
+		ow.write_u64_le(101)!
+		ow.write_u64_le(ck.committed_seq)!
+		ow.write_u64_le(ck.acked_count)!
+		ow.write_u64_le(ck.dead_letter_count)!
+		ow.write_u32_le(ck.checksum)!
+		raw_before := os.read_bytes(p_extra4)!
+		defer {
+			unsafe { raw_before.free() }
+		}
+		p_ctrl := '${p_extra4}.ctrl'
+		defer {
+			if os.exists(p_ctrl) {
+				os.rm(p_ctrl) or {}
+			}
+			unsafe { p_ctrl.free() }
+		}
+		write_crash_fixture(p_ctrl, raw_before)!
+		append_raw_spool_record(p_ctrl, cfg_r2, ow.bytes_view())!
+		mut s_ctrl := open_file(p_ctrl, cfg_r2)!
+		assert s_ctrl.delivery_state(1)!.status == .retry_scheduled
+		s_ctrl.destroy()
+		ow.write_u8(0xdd)!
+		append_raw_spool_record(p_extra4, cfg_r2, ow.bytes_view())!
+		if mut bad := open_file(p_extra4, cfg_r2) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+	// 7e. rec_enqueue with seq == max_u64 or empty dedup_key -> err_corrupt.
+	{
+		mut ow := codec.new_writer(256, .little, lim)!
+		defer {
+			ow.destroy()
+		}
+		mut st_buf := []u8{len: 36, cap: 36}
+		mut q_buf := []u8{len: 6, cap: 6}
+		defer {
+			unsafe {
+				st_buf.free()
+				q_buf.free()
+			}
+		}
+		_ = iot.encode_sample_time_into(t0, mut st_buf)!
+		_ = iot.encode_quality_into(q0, mut q_buf)!
+		ow.write_u8(rec_enqueue)!
+		write_codec_string(mut ow, 'tenant-a')!
+		ow.write_u64_le(max_u64)!
+		write_codec_string(mut ow, 'dev-corr')!
+		write_codec_string(mut ow, 'k-max')!
+		ow.write_bytes(st_buf)!
+		ow.write_bytes(q_buf)!
+		ow.write_length_prefixed(pay)!
+		append_raw_spool_record(p_extra5, cfg, ow.bytes_view())!
+		if mut bad := open_file(p_extra5, cfg) {
+			bad.destroy()
+			assert false
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+	// 7f. Reopening a healthy spool with smaller max_entries fails closed with err_limit_exceeded (NOT err_corrupt!).
+	{
+		mut s := open_file(p_extra6, cfg)!
+		_ = s.enqueue(&ctx, &dev, 'k1', pay, t0, q0)!
+		_ = s.enqueue(&ctx, &dev, 'k2', pay, t0, q0)!
+		_ = s.enqueue(&ctx, &dev, 'k3', pay, t0, q0)!
+		s.close()!
+		s.destroy()
+		cfg_small := make_test_cfg('tenant-a', 2, 8, 1, .reject_new)
+		if mut bad := open_file(p_extra6, cfg_small) {
+			bad.destroy()
+			assert false, 'shrinking max_entries below active backlog must fail'
+		} else {
+			assert errors.code_of(err) == err_limit_exceeded
+			assert errors.category_of(err) == .limit_exceeded
+			errors.destroy_error(err)
+		}
+	}
+}

@@ -625,3 +625,164 @@ fn test_remote_merge_invalidates_stale_cas_token() ! {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_twin_concurrent_merge_and_resolve_vc_limit_atomicity() ! {
+	mut dev_id := iot.DeviceId{}
+	make_test_device_id_into('tenant-lim', 'dev-lim', mut dev_id)!
+	defer {
+		dev_id.destroy()
+	}
+	r1 := clock.new_replica_id(1)!
+	r2 := clock.new_replica_id(2)!
+	r3 := clock.new_replica_id(3)!
+
+	// 1. prefer_higher_replica with max_replicas == 2: merging 3rd concurrent replica fails cleanly
+	//    with err_limit_exceeded and preserves full causal revision, branches, and winning value,
+	//    while allowing subsequent valid merges from existing replicas.
+	mut tw1 := new_twin(TwinConfig{
+		device_id:       dev_id
+		local_replica:   r1
+		conflict_policy: .prefer_higher_replica
+		max_properties:  4
+		max_key_bytes:   32
+		max_value_bytes: 32
+		max_age:         10 * time.second
+		vector_clock:    clock.VectorClockConfig{
+			max_replicas: 2
+			max_counter:  10
+		}
+	})!
+	defer {
+		tw1.destroy()
+	}
+	mut tw2 := new_twin(TwinConfig{
+		device_id:       dev_id
+		local_replica:   r2
+		conflict_policy: .prefer_higher_replica
+		max_properties:  4
+		max_key_bytes:   32
+		max_value_bytes: 32
+		max_age:         10 * time.second
+		vector_clock:    clock.VectorClockConfig{
+			max_replicas: 2
+			max_counter:  10
+		}
+	})!
+	defer {
+		tw2.destroy()
+	}
+	mut tw3 := new_twin(TwinConfig{
+		device_id:       dev_id
+		local_replica:   r3
+		conflict_policy: .prefer_higher_replica
+		max_properties:  4
+		max_key_bytes:   32
+		max_value_bytes: 32
+		max_age:         10 * time.second
+		vector_clock:    clock.VectorClockConfig{
+			max_replicas: 2
+			max_counter:  10
+		}
+	})!
+	defer {
+		tw3.destroy()
+	}
+	v1 := new_i64_value(10)
+	v2 := new_i64_value(20)
+	v3 := new_i64_value(30)
+	v4 := new_i64_value(40)
+	_ = tw1.set_desired('k', &v1, 0)!
+	_ = tw2.set_desired('k', &v2, 0)!
+	_ = tw3.set_desired('k', &v3, 0)!
+	mut u2 := tw2.export_desired_update('k')!
+	defer {
+		u2.destroy()
+	}
+	mut u3 := tw3.export_desired_update('k')!
+	defer {
+		u3.destroy()
+	}
+	assert tw1.merge_remote_desired(&u2)! == .concurrent
+	rev_before := tw1.desired_revision()
+	mut causal_before := tw1.desired_revision_clone()!
+	defer {
+		causal_before.destroy()
+	}
+	if _ := tw1.merge_remote_desired(&u3) {
+		assert false, 'merging 3rd replica into max_replicas=2 twin must fail'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert tw1.desired_revision() == rev_before
+	mut causal_after := tw1.desired_revision_clone()!
+	defer {
+		causal_after.destroy()
+	}
+	assert causal_before.compare(&causal_after)! == .equal
+	mut got_k := tw1.desired_get('k')!
+	defer {
+		got_k.destroy()
+	}
+	got_v := got_k.value_clone()
+	assert got_v.i64_value() or { 0 } == 20
+	// Subsequent valid update from replica 2 still merges cleanly.
+	_ = tw2.set_desired('k', &v4, tw2.desired_revision())!
+	mut u2_next := tw2.export_desired_update('k')!
+	defer {
+		u2_next.destroy()
+	}
+	assert tw1.merge_remote_desired(&u2_next)! == .concurrent
+	mut got_k2 := tw1.desired_get('k')!
+	defer {
+		got_k2.destroy()
+	}
+	got_v2 := got_k2.value_clone()
+	assert got_v2.i64_value() or { 0 } == 40
+
+	// 2. record_pending + resolve_conflict when max_counter is saturated: fails atomically
+	//    without corrupting desired state, causal revision, or pending conflict!
+	mut tw_p := new_twin(TwinConfig{
+		device_id:       dev_id
+		local_replica:   r1
+		conflict_policy: .record_pending
+		max_properties:  4
+		max_key_bytes:   32
+		max_value_bytes: 32
+		max_age:         10 * time.second
+		vector_clock:    clock.VectorClockConfig{
+			max_replicas: 2
+			max_counter:  1
+		}
+	})!
+	defer {
+		tw_p.destroy()
+	}
+	_ = tw_p.set_desired('k', &v1, 0)!
+	assert tw_p.merge_remote_desired(&u2)! == .concurrent
+	assert tw_p.pending_conflict_count() == 1
+	mut pc_rev_before := tw_p.desired_revision_clone()!
+	defer {
+		pc_rev_before.destroy()
+	}
+	if _ := tw_p.resolve_conflict('k', true) {
+		assert false, 'resolve_conflict exceeding max_counter must fail atomically'
+	} else {
+		assert errors.code_of(err) == err_limit_exceeded
+		assert errors.category_of(err) == .limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert tw_p.pending_conflict_count() == 1
+	mut pc_rev_after := tw_p.desired_revision_clone()!
+	defer {
+		pc_rev_after.destroy()
+	}
+	assert pc_rev_before.compare(&pc_rev_after)! == .equal
+	mut got_p := tw_p.desired_get('k')!
+	defer {
+		got_p.destroy()
+	}
+	pv := got_p.value_clone()
+	assert pv.i64_value() or { 0 } == 10
+}

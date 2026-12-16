@@ -1131,7 +1131,8 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'corrupt enqueue payload')
 			}
-			if pay_view.len > st.cfg.max_payload_bytes {
+			if pay_view.len > st.cfg.max_payload_bytes || !r.is_eof() || seq == 0
+				|| seq < st.next_seq || seq == max_u64 || dkey == '' || dedup == '' {
 				if dedup.len > 0 {
 					unsafe { dedup.free() }
 				}
@@ -1140,11 +1141,20 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				}
 				jrec.destroy()
 				cur.destroy()
-				return errors.new_literal(err_corrupt, .corrupt, 'persisted payload exceeds max_payload_bytes')
+				return errors.new_literal(err_corrupt, .corrupt, 'corrupt enqueue record bounds or trailing bytes')
 			}
-			if seq >= st.next_seq {
-				st.next_seq = seq + 1
+			if count_active_entries(st.entries) >= st.cfg.max_entries {
+				if dedup.len > 0 {
+					unsafe { dedup.free() }
+				}
+				if dkey.len > 0 {
+					unsafe { dkey.free() }
+				}
+				jrec.destroy()
+				cur.destroy()
+				return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'persisted active entries exceed configured max_entries')
 			}
+			st.next_seq = seq + 1
 			dk_full := make_dedup_key(dkey, dedup)
 			record_dedup_key(mut st, dk_full, seq)
 			if dk_full.len > 0 {
@@ -1176,11 +1186,16 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'corrupt drop seq')
 			}
-			idx := find_entry_index(st.entries, seq)
-			if idx < 0 {
+			if !r.is_eof() {
 				jrec.destroy()
 				cur.destroy()
-				return errors.new_literal(err_corrupt, .corrupt, 'drop_oldest references unknown seq')
+				return errors.new_literal(err_corrupt, .corrupt, 'trailing bytes in drop_oldest record')
+			}
+			idx := find_entry_index(st.entries, seq)
+			if idx < 0 || !is_active_status(st.entries[idx].state_val.status) {
+				jrec.destroy()
+				cur.destroy()
+				return errors.new_literal(err_corrupt, .corrupt, 'drop_oldest references unknown or terminal seq')
 			}
 			remove_dedup_key(mut st, st.entries[idx].device_val, st.entries[idx].dedup_val)
 			remove_entry_at(mut st, idx)
@@ -1223,6 +1238,11 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'corrupt inflight timestamp')
 			}
+			if !r.is_eof() {
+				jrec.destroy()
+				cur.destroy()
+				return errors.new_literal(err_corrupt, .corrupt, 'trailing bytes in mark_inflight record')
+			}
 			idx := find_entry_index(st.entries, seq)
 			if idx < 0 {
 				jrec.destroy()
@@ -1231,21 +1251,21 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 			}
 			cur_val := st.entries[idx].state_val
 			cur_st := cur_val.status
-			valid_normal := (cur_st == .pending || cur_st == .retry_scheduled) && attempt_id > 0
+			valid_attempt_id := attempt_id >= st.next_attempt_id && attempt_id < max_u64
+			valid_normal := (cur_st == .pending || cur_st == .retry_scheduled) && valid_attempt_id
 				&& cur_val.attempts < max_u32 && attempts == cur_val.attempts + 1
 			// A prior process may have crashed while an entry was .inflight; on reopen
 			// that entry recovers in-memory to .retry_scheduled and a subsequent
 			// mark_inflight appends another rec_mark_inflight with strictly higher attempt_id.
-			valid_post_crash_redispatch := cur_st == .inflight && attempt_id > cur_val.attempt_id
-				&& cur_val.attempts < max_u32 && attempts == cur_val.attempts + 1
+			valid_post_crash_redispatch := cur_st == .inflight && valid_attempt_id
+				&& attempt_id > cur_val.attempt_id && cur_val.attempts < max_u32
+				&& attempts == cur_val.attempts + 1
 			if !valid_normal && !valid_post_crash_redispatch {
 				jrec.destroy()
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'mark_inflight requires pending or retry_scheduled entry')
 			}
-			if attempt_id >= st.next_attempt_id {
-				st.next_attempt_id = attempt_id + 1
-			}
+			st.next_attempt_id = attempt_id + 1
 			st.entries[idx].state_val = DeliveryState{
 				seq:             seq
 				attempt_id:      attempt_id
@@ -1290,6 +1310,11 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				jrec.destroy()
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'corrupt ack checksum')
+			}
+			if !r.is_eof() {
+				jrec.destroy()
+				cur.destroy()
+				return errors.new_literal(err_corrupt, .corrupt, 'trailing bytes in ack record')
 			}
 			ckpt := Checkpoint{
 				journal_id:        st.journal_id
@@ -1396,6 +1421,11 @@ fn replay_journal_into_state(ctx &bctx.Context, mut st SpoolState) ! {
 				jrec.destroy()
 				cur.destroy()
 				return errors.new_literal(err_corrupt, .corrupt, 'corrupt retry checksum')
+			}
+			if !r.is_eof() {
+				jrec.destroy()
+				cur.destroy()
+				return errors.new_literal(err_corrupt, .corrupt, 'trailing bytes in retry record')
 			}
 			status := if st_u8 == u8(DeliveryStatus.dead_letter) {
 				DeliveryStatus.dead_letter
@@ -1687,6 +1717,9 @@ pub fn (mut s Spool) enqueue(ctx &bctx.Context, id &iot.DeviceId, dedup_key stri
 		need_drop = true
 	}
 
+	if st.next_seq == max_u64 {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'spool sequence counter overflow')
+	}
 	seq := st.next_seq
 	mut entry := SpoolEntry{
 		seq_val:     seq
@@ -1718,7 +1751,9 @@ pub fn (mut s Spool) enqueue(ctx &bctx.Context, id &iot.DeviceId, dedup_key stri
 			return err
 		}
 		drop_rec_bytes := u64(journal.record_overhead_bytes) + u64(ow_drop.bytes_view().len)
-		if cur_bytes + drop_rec_bytes + enq_rec_bytes > st.cfg.journal.max_total_bytes {
+		if cur_bytes > st.cfg.journal.max_total_bytes
+			|| drop_rec_bytes > st.cfg.journal.max_total_bytes - cur_bytes
+			|| enq_rec_bytes > st.cfg.journal.max_total_bytes - cur_bytes - drop_rec_bytes {
 			ow_drop.destroy()
 			entry.destroy()
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'offline journal exceeds max_total_bytes')
@@ -1732,7 +1767,8 @@ pub fn (mut s Spool) enqueue(ctx &bctx.Context, id &iot.DeviceId, dedup_key stri
 		remove_dedup_key(mut st, st.entries[victim_idx].device_val, st.entries[victim_idx].dedup_val)
 		remove_entry_at(mut st, victim_idx)
 	} else {
-		if cur_bytes + enq_rec_bytes > st.cfg.journal.max_total_bytes {
+		if cur_bytes > st.cfg.journal.max_total_bytes
+			|| enq_rec_bytes > st.cfg.journal.max_total_bytes - cur_bytes {
 			entry.destroy()
 			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'offline journal exceeds max_total_bytes')
 		}
@@ -1877,7 +1913,7 @@ pub fn (mut s Spool) mark_inflight(ctx &bctx.Context, seq u64, now_ns u64) !Deli
 	if cur.status != .pending && cur.status != .retry_scheduled {
 		return errors.new_literal(err_invalid_state, .conflict, 'entry is not pending or retry_scheduled')
 	}
-	if cur.attempts == max_u32 {
+	if cur.attempts == max_u32 || st.next_attempt_id == max_u64 {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'attempt counter overflow')
 	}
 	attempt_id := st.next_attempt_id

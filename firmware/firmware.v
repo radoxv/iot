@@ -330,6 +330,13 @@ mut:
 	target_board     string
 	trusted_pub_key  []u8
 	sig_provider     primitives.SignatureProvider
+	updater_cfg      updates.UpdaterConfig
+	consumed_tickets []string
+	has_prev_known   bool
+	has_prev         bool
+	prev_version     updates.SemVer
+	prev_epoch       u64
+	prev_digest      inspect.Digest
 	boot             BootloaderProviderRef
 	dev_id           iot.DeviceId
 	updater          updates.Updater
@@ -424,23 +431,52 @@ fn read_validated_partitions(boot BootloaderProviderRef) !(PartitionInfo, Partit
 	return sa, sb
 }
 
-fn init_firmware_manager(cfg FirmwareConfig, boot BootloaderProviderRef, mut up updates.Updater) !FirmwareManager {
+fn init_firmware_manager(cfg FirmwareConfig, boot BootloaderProviderRef, mut up updates.Updater, fresh_memory bool) !FirmwareManager {
 	sa, sb := read_validated_partitions(boot)!
+	cur_ver := up.current_version()
+	cur_epoch := up.current_epoch()
+	sa_confirmed := sa.state == .active_confirmed
+	sb_confirmed := sb.state == .active_confirmed
+	sa_matches := sa.state != .unset && sa.state != .corrupt && sa.version == cur_ver
+		&& sa.security_epoch == cur_epoch
+	sb_matches := sb.state != .unset && sb.state != .corrupt && sb.version == cur_ver
+		&& sb.security_epoch == cur_epoch
+
 	mut confirmed := PartitionSlot.slot_a
 	mut confirmed_digest := inspect.Digest{}
-	if sa.state == .active_confirmed {
+	mut slot_journal_mismatch := false
+	if sa_confirmed && !sb_confirmed {
 		confirmed = .slot_a
-		confirmed_digest = sa.digest
-	} else if sb.state == .active_confirmed {
+		if sa_matches {
+			confirmed_digest = sa.digest
+		} else {
+			slot_journal_mismatch = true
+		}
+	} else if sb_confirmed && !sa_confirmed {
 		confirmed = .slot_b
-		confirmed_digest = sb.digest
+		if sb_matches {
+			confirmed_digest = sb.digest
+		} else {
+			slot_journal_mismatch = true
+		}
+	} else if sa_confirmed && sb_confirmed {
+		slot_journal_mismatch = true
+		if sa_matches && !sb_matches {
+			confirmed = .slot_a
+			confirmed_digest = sa.digest
+		} else if sb_matches && !sa_matches {
+			confirmed = .slot_b
+			confirmed_digest = sb.digest
+		}
 	}
+
 	mut active := confirmed
 	mut trial := PartitionSlot.unset
 	mut has_trial := false
 	mut outcome := UpdateOutcome.idle
 	up_state := up.state()
-	if up_state == .staged && ((sa.state == .pending_trial) != (sb.state == .pending_trial)) {
+	if up_state == .staged && !slot_journal_mismatch
+		&& ((sa.state == .pending_trial) != (sb.state == .pending_trial)) {
 		has_trial = true
 		trial = if sa.state == .pending_trial {
 			PartitionSlot.slot_a
@@ -458,15 +494,27 @@ fn init_firmware_manager(cfg FirmwareConfig, boot BootloaderProviderRef, mut up 
 		}
 		active = trial
 		outcome = .recovery_required
-	} else if sa.state == .staged || sb.state == .staged || up_state == .staged
-		|| up_state == .recovery_required
-		|| (sa.state != .active_confirmed && sb.state != .active_confirmed) {
+	} else if slot_journal_mismatch || sa.state == .staged || sb.state == .staged
+		|| up_state == .staged || up_state == .recovery_required
+		|| (!sa_confirmed && !sb_confirmed) {
 		outcome = .recovery_required
+	}
+	mut consumed := []string{cap: 8}
+	unsafe { consumed.flags.set(.noslices) }
+	owned_up_cfg := updates.UpdaterConfig{
+		...cfg.updater
+		updater_id:         clone_str(cfg.updater.updater_id)
+		trusted_key_id:     clone_str(cfg.updater.trusted_key_id)
+		trusted_public_key: []u8{}
 	}
 	mut st := &FirmwareManagerState{
 		target_board:     clone_str(cfg.target_board)
 		trusted_pub_key:  clone_bytes(cfg.updater.trusted_public_key)
 		sig_provider:     cfg.updater.sig_provider
+		updater_cfg:      owned_up_cfg
+		consumed_tickets: consumed
+		has_prev_known:   fresh_memory
+		has_prev:         false
 		boot:             boot
 		dev_id:           cfg.device_id.clone()
 		updater:          up
@@ -505,7 +553,7 @@ pub fn open_memory(cfg FirmwareConfig, boot BootloaderProviderRef) !FirmwareMana
 			up.destroy()
 		}
 	}
-	mgr := init_firmware_manager(cfg, boot, mut up)!
+	mgr := init_firmware_manager(cfg, boot, mut up, true)!
 	ok = true
 	return mgr
 }
@@ -524,7 +572,7 @@ pub fn open_file(path string, cfg FirmwareConfig, boot BootloaderProviderRef) !F
 			up.destroy()
 		}
 	}
-	mgr := init_firmware_manager(cfg, boot, mut up)!
+	mgr := init_firmware_manager(cfg, boot, mut up, false)!
 	ok = true
 	return mgr
 }
@@ -720,10 +768,21 @@ pub fn (mut m FirmwareManager) confirm_boot(mut ctx bctx.Context, pkg updates.Re
 		st.mtx.unlock()
 		return errors.new_literal(err_closed, .closed, 'firmware manager is closed')
 	}
+	prev_ver := st.updater.current_version()
+	prev_epoch := st.updater.current_epoch()
+	prev_dig := st.confirmed_digest
 	st.updater.install(mut ctx, pkg, artifact) or {
 		st.mtx.unlock()
 		return map_updater_error(err)
 	}
+	// Journal durably committed pkg; record previous slot and committed digest immediately
+	// so recover() reconciles to trial_slot if boot.confirm_fn fails.
+	st.has_prev_known = true
+	st.has_prev = true
+	st.prev_version = prev_ver
+	st.prev_epoch = prev_epoch
+	st.prev_digest = prev_dig
+	st.confirmed_digest = pkg.artifact_digest
 	st.mtx.unlock()
 
 	boot.confirm_fn(boot.self, trial_slot) or {
@@ -737,20 +796,52 @@ pub fn (mut m FirmwareManager) confirm_boot(mut ctx bctx.Context, pkg updates.Re
 	defer {
 		st.mtx.unlock()
 	}
-	if st.closed {
-		return errors.new_literal(err_closed, .closed, 'firmware manager is closed')
-	}
 	st.confirmed_slot = trial_slot
 	st.active_slot = trial_slot
 	st.confirmed_digest = pkg.artifact_digest
 	st.trial_slot = .unset
 	st.has_trial = false
 	st.outcome = .confirmed
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'firmware manager is closed')
+	}
 	return build_status_locked(mut st)
 }
 
-// rollback verifies fallback slot readiness, switches bootloader to the fallback slot, and
-// consumes the single-use signed RollbackTicket through security.updates.Updater.rollback.
+fn precheck_rollback_state_locked(mut st FirmwareManagerState, ticket updates.RollbackTicket) ! {
+	if st.updater_cfg.version_policy.rollback_mode != .signed_rollback_ticket {
+		return errors.new_literal(err_rollback_rejected, .conflict, 'firmware rollback forbidden by policy')
+	}
+	cur_ver := st.updater.current_version()
+	cur_epoch := st.updater.current_epoch()
+	if ticket.updater_id != st.updater_cfg.updater_id || ticket.from_version != cur_ver
+		|| ticket.from_epoch != cur_epoch
+		|| ticket.target_epoch < st.updater_cfg.version_policy.min_security_epoch {
+		return errors.new_literal(err_rollback_rejected, .conflict, 'rollback ticket does not match active release')
+	}
+	if st.has_prev_known {
+		if !st.has_prev || ticket.target_version != st.prev_version
+			|| ticket.target_epoch != st.prev_epoch
+			|| (st.prev_digest.is_valid() && !ticket.target_digest.equal(st.prev_digest)) {
+			return errors.new_literal(err_rollback_rejected, .conflict, 'rollback ticket does not match previous slot')
+		}
+	}
+	for tid in st.consumed_tickets {
+		if tid == ticket.ticket_id {
+			return errors.new_literal(err_rollback_rejected, .conflict, 'rollback ticket already consumed')
+		}
+	}
+	if ticket.key_id != st.updater_cfg.trusted_key_id {
+		return errors.new_literal(err_signature_invalid, .conflict, 'rollback ticket key_id mismatch')
+	}
+}
+
+// rollback verifies ticket authorization/signature/expiry and fallback slot readiness BEFORE
+// activating the fallback bootloader slot, then consumes the single-use signed RollbackTicket
+// through Updater.rollback and confirms the fallback slot. Any post-activation failure enters
+// .recovery_required. Note: BootloaderProviderRef callbacks may re-enter read-only manager
+// methods; UpdaterConfig.clock / sig_provider callbacks must not re-enter FirmwareManager
+// because security.updates.Updater holds its own internal mutex during verification.
 pub fn (mut m FirmwareManager) rollback(mut ctx bctx.Context, ticket updates.RollbackTicket) !UpdateStatus {
 	mut st := check_manager_open(m)!
 	check_ctx(ctx)!
@@ -768,12 +859,39 @@ pub fn (mut m FirmwareManager) rollback(mut ctx bctx.Context, ticket updates.Rol
 		st.mtx.unlock()
 		return errors.new_literal(err_recovery_required, .conflict, 'firmware operation already in progress')
 	}
+	precheck_rollback_state_locked(mut st, ticket) or {
+		st.mtx.unlock()
+		return err
+	}
 	boot := st.boot
 	confirmed_slot := st.confirmed_slot
+	clk := st.updater_cfg.clock
+	sig_prov := st.sig_provider
+	mut pub_key := clone_bytes(st.trusted_pub_key)
 	st.in_progress = true
 	st.mtx.unlock()
 	defer {
+		unsafe { pub_key.free() }
 		st.clear_in_progress()
+	}
+
+	now_ts := clk.now_wall() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_provider_failed, .unavailable, 'firmware updater clock failed')
+	}
+	if now_ts.unix_seconds() >= ticket.expires_at_unix {
+		return errors.new_literal(err_expired, .conflict, 'rollback ticket expired')
+	}
+	mut tpay := ticket.canonical_payload() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid rollback ticket payload')
+	}
+	defer {
+		unsafe { tpay.free() }
+	}
+	sig_prov.verify(pub_key, tpay, ticket.signature) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_signature_invalid, .conflict, 'rollback ticket signature invalid')
 	}
 
 	sa, sb := read_validated_partitions(boot)!
@@ -790,6 +908,13 @@ pub fn (mut m FirmwareManager) rollback(mut ctx bctx.Context, ticket updates.Rol
 		return errors.new_literal(err_rollback_rejected, .conflict, 'fallback partition does not match rollback ticket')
 	}
 
+	st.mtx.lock()
+	if st.closed {
+		st.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'firmware manager is closed')
+	}
+	st.mtx.unlock()
+
 	boot.activate_fn(boot.self, mut ctx, fallback_slot) or {
 		errors.destroy_error(err)
 		st.mtx.lock()
@@ -800,13 +925,23 @@ pub fn (mut m FirmwareManager) rollback(mut ctx bctx.Context, ticket updates.Rol
 
 	st.mtx.lock()
 	if st.closed {
+		st.outcome = .recovery_required
 		st.mtx.unlock()
 		return errors.new_literal(err_closed, .closed, 'firmware manager is closed')
 	}
 	st.updater.rollback(mut ctx, ticket) or {
+		// Bootloader already activated fallback_slot; enter recovery_required so recover() reconciles it.
+		st.outcome = .recovery_required
 		st.mtx.unlock()
 		return map_updater_error(err)
 	}
+	st.consumed_tickets << clone_str(ticket.ticket_id)
+	st.confirmed_digest = ticket.target_digest
+	st.has_prev_known = true
+	st.has_prev = false
+	st.prev_version = updates.SemVer{}
+	st.prev_epoch = 0
+	st.prev_digest = inspect.Digest{}
 	st.mtx.unlock()
 
 	boot.confirm_fn(boot.self, fallback_slot) or {
@@ -820,9 +955,6 @@ pub fn (mut m FirmwareManager) rollback(mut ctx bctx.Context, ticket updates.Rol
 	defer {
 		st.mtx.unlock()
 	}
-	if st.closed {
-		return errors.new_literal(err_closed, .closed, 'firmware manager is closed')
-	}
 	st.confirmed_slot = fallback_slot
 	st.active_slot = fallback_slot
 	st.confirmed_digest = ticket.target_digest
@@ -830,12 +962,16 @@ pub fn (mut m FirmwareManager) rollback(mut ctx bctx.Context, ticket updates.Rol
 	st.has_trial = false
 	st.rollback_count++
 	st.outcome = .rolled_back
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'firmware manager is closed')
+	}
 	return build_status_locked(mut st)
 }
 
-// recover reconciles an interrupted update or failed trial boot by running Updater.recover()
-// (rolling back uncommitted staged records without needing a rollback ticket) and reverting
-// any unconfirmed trial bootloader slot to the confirmed fallback slot idempotently.
+// recover reconciles an interrupted update, failed trial boot, or bootloader/journal mismatch
+// by running Updater.recover() and aligning the bootloader to the single partition matching
+// the durably committed release. Fails closed with err_recovery_required if neither partition
+// matches the committed release.
 pub fn (mut m FirmwareManager) recover() !UpdateStatus {
 	mut st := check_manager_open(m)!
 	st.mtx.lock()
@@ -854,8 +990,10 @@ pub fn (mut m FirmwareManager) recover() !UpdateStatus {
 	boot := st.boot
 	cur_ver := st.updater.current_version()
 	cur_epoch := st.updater.current_epoch()
+	up_state := st.updater.state()
 	cur_digest := st.confirmed_digest
 	confirmed_slot := st.confirmed_slot
+	trial_slot := st.trial_slot
 	has_trial := st.has_trial
 	prev_outcome := st.outcome
 	st.in_progress = true
@@ -867,6 +1005,12 @@ pub fn (mut m FirmwareManager) recover() !UpdateStatus {
 	sa, sb := read_validated_partitions(boot)!
 	a_match := slot_matches_committed(sa, cur_ver, cur_epoch, cur_digest)
 	b_match := slot_matches_committed(sb, cur_ver, cur_epoch, cur_digest)
+	if !a_match && !b_match {
+		st.mtx.lock()
+		st.outcome = .recovery_required
+		st.mtx.unlock()
+		return errors.new_literal(err_recovery_required, .conflict, 'no partition matches committed firmware release')
+	}
 	mut target_slot := confirmed_slot
 	if a_match && b_match {
 		target_slot = if sb.state == .active_confirmed && sa.state != .active_confirmed {
@@ -876,21 +1020,20 @@ pub fn (mut m FirmwareManager) recover() !UpdateStatus {
 		}
 	} else if a_match {
 		target_slot = .slot_a
-	} else if b_match {
-		target_slot = .slot_b
-	} else if sa.state == .active_confirmed {
-		target_slot = .slot_a
-	} else if sb.state == .active_confirmed {
+	} else {
 		target_slot = .slot_b
 	}
 
 	target_part := if target_slot == .slot_a { sa } else { sb }
 	other_part := if target_slot == .slot_a { sb } else { sa }
 	already_reconciled := target_part.state == .active_confirmed
-		&& other_part.state != .pending_trial && other_part.state != .staged && !has_trial
-		&& !rep.fallback_triggered
+		&& other_part.state != .active_confirmed && other_part.state != .pending_trial
+		&& other_part.state != .staged && !has_trial && !rep.fallback_triggered
 
 	if !already_reconciled {
+		is_rollback := rep.fallback_triggered || up_state == .rolled_back
+			|| (has_trial && target_slot != trial_slot) || (target_part.state != .pending_trial
+			&& (other_part.state == .pending_trial || other_part.state == .staged))
 		boot.activate_fn(boot.self, mut st.bg_ctx, target_slot) or {
 			errors.destroy_error(err)
 			st.mtx.lock()
@@ -917,8 +1060,12 @@ pub fn (mut m FirmwareManager) recover() !UpdateStatus {
 		st.confirmed_digest = target_part.digest
 		st.trial_slot = .unset
 		st.has_trial = false
-		st.rollback_count++
-		st.outcome = .rolled_back
+		if is_rollback {
+			st.rollback_count++
+			st.outcome = .rolled_back
+		} else {
+			st.outcome = .confirmed
+		}
 		return build_status_locked(mut st)
 	}
 
@@ -964,10 +1111,21 @@ pub fn (mut m FirmwareManager) destroy() {
 	st.closed = true
 	st.updater.destroy()
 	st.dev_id.destroy()
+	st.bg_ctx.destroy()
 	if st.target_board.len > 0 {
 		unsafe { st.target_board.free() }
 	}
 	st.target_board = ''
+	if st.updater_cfg.updater_id.len > 0 {
+		unsafe { st.updater_cfg.updater_id.free() }
+	}
+	if st.updater_cfg.trusted_key_id.len > 0 {
+		unsafe { st.updater_cfg.trusted_key_id.free() }
+	}
+	if st.consumed_tickets.cap > 0 {
+		unsafe { st.consumed_tickets.free() }
+	}
+	st.consumed_tickets = []string{}
 	if st.trusted_pub_key.cap > 0 {
 		unsafe { st.trusted_pub_key.free() }
 	}
