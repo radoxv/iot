@@ -112,6 +112,15 @@ fn status_str(s offline.DeliveryStatus) string {
 	}
 }
 
+fn seq_outcome_str(o offline.SeqDedupOutcome) string {
+	return match o {
+		.unset { 'unset' }
+		.accepted { 'accepted' }
+		.duplicate { 'duplicate' }
+		.too_old { 'too_old' }
+	}
+}
+
 fn run_iot_offline_case(mut dctx drift_v.DriftContext, case_id string) ! {
 	op := dctx.when_str(case_id, 'operation')!
 	defer {
@@ -336,6 +345,290 @@ fn run_iot_offline_case(mut dctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'seq_dedup_invalid_config' {
+			if _ := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    100
+				max_exceptions: 8
+			}) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'seq_dedup_window_verdicts' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+			})!
+			defer {
+				w.destroy()
+			}
+			_ = w.check(0)!
+			// Out-of-order burst within window then complete 1..=64.
+			_ = w.check(5)!
+			for s := u64(1); s <= 64; s++ {
+				if s == 5 {
+					continue
+				}
+				assert w.check(s)!.outcome == .accepted
+			}
+			dup := w.check(5)!
+			st := w.stats()
+			status = seq_outcome_str(dup.outcome)
+			int_out = i64(st.accepted_count)
+			int_sec = i64(st.confirmed_prefix)
+			bool_out = st.has_confirmed_prefix
+		}
+		'seq_dedup_far_late_exception' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+			})!
+			defer {
+				w.destroy()
+			}
+			for s := u64(0); s <= 100; s++ {
+				if s == 10 || s == 20 {
+					continue
+				}
+				_ = w.check(s)!
+			}
+			pk := w.peek(20)!
+			non_mut := pk.outcome == .accepted && w.stats().active_exceptions == 2
+			late_res := w.check(20)!
+			replay_dup := w.check(20)!.outcome == .duplicate && w.check(15)!.outcome == .duplicate
+			st := w.stats()
+			status = seq_outcome_str(late_res.outcome)
+			int_out = i64(st.far_late_accepted)
+			int_sec = i64(st.active_exceptions)
+			bool_out = non_mut
+			bool_sec = replay_dup
+		}
+		'seq_dedup_exception_overflow_too_old' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 3
+			})!
+			defer {
+				w.destroy()
+			}
+			for s := u64(0); s <= 120; s++ {
+				if s == 1 || s == 2 || s == 3 || s == 4 || s == 5 {
+					continue
+				}
+				_ = w.check(s)!
+			}
+			// Holes 1 and 2 evicted -> horizon_floor == 3; holes 3, 4, 5 retained.
+			ev_res := w.check(2)!
+			st_before := w.stats()
+			ret_ok := w.check(3)!.outcome == .accepted
+			status = seq_outcome_str(ev_res.outcome)
+			int_out = i64(st_before.exception_evictions)
+			int_sec = i64(st_before.horizon_floor)
+			bool_out = ret_ok
+		}
+		'seq_dedup_gap_boundary' {
+			mut w_eq := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+			})!
+			defer {
+				w_eq.destroy()
+			}
+			for s := u64(0); s <= 10; s++ {
+				_ = w_eq.check(s)!
+			}
+			req := w_eq.check(78)!
+			eq_dup_ok := w_eq.check(5)!.outcome == .duplicate
+
+			mut w_gt := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+			})!
+			defer {
+				w_gt.destroy()
+			}
+			for s := u64(0); s <= 10; s++ {
+				_ = w_gt.check(s)!
+			}
+			rgt := w_gt.check(79)!
+			gt_old_ok := w_gt.check(11)!.outcome == .too_old && w_gt.check(12)!.outcome == .accepted
+
+			int_out = i64(req.horizon_floor)
+			int_sec = i64(rgt.horizon_floor)
+			bool_out = eq_dup_ok
+			bool_sec = gt_old_ok
+		}
+		'seq_dedup_max_u64_boundary' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+			})!
+			defer {
+				w.destroy()
+			}
+			_ = w.check(0)!
+			_ = w.check(max_u64)!
+			dup_max := w.check(max_u64)!
+			old_ok := w.check(max_u64 - 68)!.outcome == .too_old
+			late_ok := w.check(max_u64 - 67)!.outcome == .accepted
+				&& w.check(max_u64 - 67)!.outcome == .duplicate
+				&& w.check(max_u64 - 1)!.outcome == .accepted
+			status = seq_outcome_str(dup_max.outcome)
+			int_out = i64(w.stats().active_exceptions)
+			bool_out = old_ok
+			bool_sec = late_ok
+		}
+		'seq_dedup_future_epoch_rejected' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+				initial_epoch:  1
+			})!
+			defer {
+				w.destroy()
+			}
+			_ = w.check_epoch(1, 10)!
+			if _ := w.check_epoch(2, 0) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			int_out = i64(w.stats().epoch)
+		}
+		'seq_dedup_epoch_rollover' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+				initial_epoch:  1
+			})!
+			defer {
+				w.destroy()
+			}
+			_ = w.check_epoch(1, max_u64)!
+			w.advance_epoch(2)!
+			new_ok := w.check_epoch(2, 0)!.outcome == .accepted
+			stale := w.check_epoch(1, max_u64)!
+			status = seq_outcome_str(stale.outcome)
+			int_out = i64(w.stats().epoch)
+			bool_out = new_ok
+			bool_sec = stale.outcome == .too_old
+		}
+		'seq_dedup_batch_atomic_error' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 4
+			})!
+			defer {
+				w.destroy()
+			}
+			mut seqs := [u64(1), 2, 3]
+			defer {
+				unsafe { seqs.free() }
+			}
+			mut small := [offline.SeqDedupOutcome.too_old]
+			defer {
+				unsafe { small.free() }
+			}
+			if _ := w.check_batch_into(seqs, mut small) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bool_out = w.stats().has_seen
+			bool_sec = small[0] == .too_old
+		}
+		'seq_dedup_snapshot_recovery' {
+			mut w := offline.new_seq_dedup_window(offline.SeqDedupConfig{
+				window_bits:    64
+				max_exceptions: 8
+				initial_epoch:  4
+			})!
+			defer {
+				w.destroy()
+			}
+			for s := u64(0); s <= 200; s++ {
+				if s == 42 || s == 77 || s == 150 {
+					continue
+				}
+				_ = w.check(s)!
+			}
+			s1_len := w.snapshot_encoded_len()!
+			mut s1 := []u8{len: s1_len, cap: s1_len}
+			defer {
+				unsafe { s1.free() }
+			}
+			_ = w.encode_snapshot_into(mut s1)!
+
+			// Verify bit-flipped snapshot fails with err_corrupt (140711).
+			mut bad := []u8{len: s1_len, cap: s1_len}
+			defer {
+				unsafe { bad.free() }
+			}
+			unsafe { vmemcpy(bad.data, s1.data, s1_len) }
+			bad[s1_len - 1] ^= 0x01
+			mut corrupt_code := 0
+			if mut dec_bad := offline.decode_seq_dedup_window(bad) {
+				dec_bad.destroy()
+			} else {
+				corrupt_code = errors.code_of(err)
+				errors.destroy_error(err)
+			}
+
+			tail := [u64(201), 202, 77, 150, 220]
+			overlap := [u64(199), 200, 201, 202, 77, 150, 220]
+			defer {
+				unsafe {
+					(&array(&tail)).free()
+					(&array(&overlap)).free()
+				}
+			}
+			for s in tail {
+				_ = w.check(s)!
+			}
+			s2_len := w.snapshot_encoded_len()!
+			mut s2_live := []u8{len: s2_len, cap: s2_len}
+			defer {
+				unsafe { s2_live.free() }
+			}
+			_ = w.encode_snapshot_into(mut s2_live)!
+
+			mut w_rec := offline.decode_seq_dedup_window(s1)!
+			defer {
+				w_rec.destroy()
+			}
+			for s in tail {
+				_ = w_rec.check(s)!
+			}
+			mut s2_rec := []u8{len: s2_len, cap: s2_len}
+			defer {
+				unsafe { s2_rec.free() }
+			}
+			_ = w_rec.encode_snapshot_into(mut s2_rec)!
+
+			mut w_ov := offline.decode_seq_dedup_window(s1)!
+			defer {
+				w_ov.destroy()
+			}
+			for s in overlap {
+				_ = w_ov.check(s)!
+			}
+			int_out = i64(corrupt_code)
+			int_sec = i64(w_ov.stats().highest_seq)
+			bool_out = s2_rec == s2_live
+			bool_sec = w_ov.peek(42)!.outcome == w.peek(42)!.outcome
+				&& w_ov.peek(77)!.outcome == w.peek(77)!.outcome
+				&& w_ov.stats().confirmed_prefix == w.stats().confirmed_prefix
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -382,6 +675,16 @@ fn test_iot_offline_contract() ! {
 		'file-backed-reopen-recovers-inflight-payload-and-dedup',
 		'unauthenticated-device-rejected',
 		'zero-config-and-undersized-dedup-rejected',
+		'seq-dedup-invalid-config-rejected',
+		'seq-dedup-in-order-reorder-and-duplicate-verdicts',
+		'seq-dedup-far-late-exception-accepted-once-then-duplicate',
+		'seq-dedup-exception-overflow-advances-horizon-too-old',
+		'seq-dedup-gap-jump-boundary-eq-vs-gt-exceptions',
+		'seq-dedup-max-u64-boundary-and-huge-gap-jump',
+		'seq-dedup-future-epoch-rejected-fail-closed',
+		'seq-dedup-advance-epoch-rolls-over-and-rejects-stale',
+		'seq-dedup-batch-undersized-dst-fails-atomically',
+		'seq-dedup-snapshot-crash-recovery-and-corrupt-reject',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'iot-offline'

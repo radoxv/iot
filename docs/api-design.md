@@ -25,9 +25,11 @@
 - **Fail-closed enums:** every policy, trust, mode, state, severity, outcome,
   and status enum starts with `.unset` (`0`) so zero-initialized values fail
   closed.
-- **`*_into` convention:** caller-supplied byte buffers use canonical parameter
-  name `mut dst []u8` in `(inputs..., mut dst, policy/limits...)` order and
-  leave every byte of `dst` untouched on rejection.
+- **`*_into` convention:** caller-supplied output buffers use canonical
+  parameter name `mut dst []u8` (and typed output slices such as
+  `mut dst []SeqDedupOutcome` follow the same `mut dst` contract) in
+  `(inputs..., mut dst, policy/limits...)` order and leave every element of
+  `dst` untouched on rejection.
 - **Context alias:** `import base.context as bctx`; cancellable or blocking
   operations accept `mut ctx bctx.Context` (or `ctx &bctx.Context` for
   non-blocking checks) as the first parameter after the receiver. Pure parsers

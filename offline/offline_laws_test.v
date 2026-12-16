@@ -431,3 +431,598 @@ fn test_law_drop_oldest_evicts_older_inflight_before_newer_pending() ! {
 	assert st.pending_count == 2
 	assert st.dropped_count == 1
 }
+
+// Independent reference oracle for SeqDedupWindow: uses ONLY an unbounded map[u64]bool
+// and a sorted list of unseen sequences in [horizon, window_floor), sharing zero
+// production bitmap, hash-bucket, or eviction helpers.
+// For all advances with (new_wf - old_wf) <= 100_000 (covering Phases 1-4, all gap-jump
+// sweeps up to 50_000, zero-exception, and age-decisive regimes), the oracle iterates
+// naively over every individual departing integer against `seen`. Only for astronomical
+// jumps (> 100_000, e.g. jumping into the max_u64 regime) does it evaluate the exact
+// order statistic over the symbolic contiguous unseen interval [old_hi + 1, new_wf).
+struct RefSeqDedupOracle {
+mut:
+	w_bits              u64
+	max_exc             int
+	max_late            u64
+	has_seen            bool
+	hi                  u64
+	horizon             u64
+	seen                map[u64]bool
+	unseen_lo           []u64
+	accepted_count      u64
+	duplicate_count     u64
+	too_old_count       u64
+	far_late_accepted   u64
+	exception_evictions u64
+	age_decisive_steps  int
+}
+
+fn new_ref_seq_oracle(w_bits int, max_exc int, max_late u64) RefSeqDedupOracle {
+	mut ul := []u64{cap: if max_exc > 0 { max_exc + 2 } else { 4 }}
+	unsafe { ul.flags.set(.noslices) }
+	return RefSeqDedupOracle{
+		w_bits:    u64(w_bits)
+		max_exc:   max_exc
+		max_late:  max_late
+		seen:      map[u64]bool{}
+		unseen_lo: ul
+	}
+}
+
+fn (mut o RefSeqDedupOracle) destroy() {
+	unsafe { o.seen.free() }
+	if o.unseen_lo.cap > 0 {
+		unsafe { o.unseen_lo.free() }
+	}
+}
+
+fn (o &RefSeqDedupOracle) cur_window_floor() u64 {
+	if !o.has_seen {
+		return 0
+	}
+	return if o.hi >= o.w_bits - 1 { o.hi - (o.w_bits - 1) } else { u64(0) }
+}
+
+fn (o &RefSeqDedupOracle) peek(seq u64) SeqDedupOutcome {
+	if !o.has_seen {
+		return .accepted
+	}
+	if seq < o.horizon {
+		return .too_old
+	}
+	if seq in o.seen {
+		return .duplicate
+	}
+	return .accepted
+}
+
+fn (mut o RefSeqDedupOracle) push_unseen(x u64) {
+	if o.max_exc == 0 {
+		o.exception_evictions++
+		if x + 1 > o.horizon {
+			o.horizon = x + 1
+		}
+		return
+	}
+	if o.unseen_lo.len >= o.max_exc {
+		ev := o.unseen_lo[0]
+		for i := 0; i + 1 < o.unseen_lo.len; i++ {
+			o.unseen_lo[i] = o.unseen_lo[i + 1]
+		}
+		unsafe {
+			o.unseen_lo.len = o.unseen_lo.len - 1
+		}
+		o.exception_evictions++
+		if ev + 1 > o.horizon {
+			o.horizon = ev + 1
+		}
+	}
+	o.unseen_lo << x
+}
+
+fn (mut o RefSeqDedupOracle) check(seq u64) SeqDedupOutcome {
+	if !o.has_seen {
+		wf := if seq >= o.w_bits - 1 { seq - (o.w_bits - 1) } else { u64(0) }
+		o.has_seen = true
+		o.hi = seq
+		o.horizon = wf
+		o.seen[seq] = true
+		o.accepted_count++
+		return .accepted
+	}
+	if seq < o.horizon {
+		o.too_old_count++
+		return .too_old
+	}
+	if seq in o.seen {
+		o.duplicate_count++
+		return .duplicate
+	}
+	o.seen[seq] = true
+	o.accepted_count++
+	if seq > o.hi {
+		old_hi := o.hi
+		old_wf := if old_hi >= o.w_bits - 1 { old_hi - (o.w_bits - 1) } else { u64(0) }
+		new_wf := if seq >= o.w_bits - 1 { seq - (o.w_bits - 1) } else { u64(0) }
+		prev_horizon := o.horizon
+		af := if o.max_late > 0 && new_wf > o.max_late { new_wf - o.max_late } else { u64(0) }
+
+		// Track whether age cutoff strictly beats capacity-only cutoff on this step.
+		if af > prev_horizon && new_wf > old_wf && new_wf - old_wf <= 100_000 {
+			mut total_unseen_ge_prev := u64(o.unseen_lo.len)
+			start_chk := if old_wf > prev_horizon { old_wf } else { prev_horizon }
+			mut unseen_ge_af := u64(0)
+			for i := 0; i < o.unseen_lo.len; i++ {
+				if o.unseen_lo[i] >= af {
+					unseen_ge_af++
+				}
+			}
+			for x := start_chk; x < new_wf; x++ {
+				if x !in o.seen {
+					total_unseen_ge_prev++
+					if x >= af {
+						unseen_ge_af++
+					}
+				}
+			}
+			if unseen_ge_af < u64(o.max_exc) && total_unseen_ge_prev > unseen_ge_af {
+				o.age_decisive_steps++
+			}
+		}
+
+		if af > o.horizon {
+			mut keep := 0
+			for i := 0; i < o.unseen_lo.len; i++ {
+				if o.unseen_lo[i] >= af {
+					o.unseen_lo[keep] = o.unseen_lo[i]
+					keep++
+				} else {
+					o.exception_evictions++
+				}
+			}
+			unsafe {
+				o.unseen_lo.len = keep
+			}
+			o.horizon = af
+		}
+
+		if new_wf > old_wf {
+			if new_wf - old_wf <= 100_000 {
+				// Naive element-by-element scan against unbounded `seen` map (no production shortcut).
+				start := if old_wf > prev_horizon { old_wf } else { prev_horizon }
+				for x := start; x < new_wf; x++ {
+					if x !in o.seen {
+						if x < o.horizon {
+							o.exception_evictions++
+						} else {
+							o.push_unseen(x)
+						}
+					}
+				}
+			} else {
+				// Astronomical jump (> 100_000): exact order-statistic over symbolic unseen interval.
+				gap_start := old_hi + 1
+				bm_start := if old_wf > prev_horizon { old_wf } else { prev_horizon }
+				mut bm_unseen := u64(0)
+				if bm_start < gap_start {
+					for x := bm_start; x < gap_start; x++ {
+						if x !in o.seen {
+							bm_unseen++
+						}
+					}
+				}
+				cap_cut := if new_wf >= u64(o.max_exc) { new_wf - u64(o.max_exc) } else { u64(0) }
+				eff := if cap_cut > o.horizon { cap_cut } else { o.horizon }
+				gap_count_start := if gap_start > prev_horizon { gap_start } else { prev_horizon }
+				gap_evicted := if eff > gap_count_start { eff - gap_count_start } else { u64(0) }
+				o.exception_evictions = sat_add_u64(o.exception_evictions, u64(o.unseen_lo.len))
+				o.exception_evictions = sat_add_u64(o.exception_evictions, bm_unseen)
+				o.exception_evictions = sat_add_u64(o.exception_evictions, gap_evicted)
+				unsafe {
+					o.unseen_lo.len = 0
+				}
+				o.horizon = eff
+				for x := eff; x < new_wf; x++ {
+					assert x !in o.seen
+					o.unseen_lo << x
+				}
+			}
+		}
+		o.hi = seq
+	} else {
+		wf := o.cur_window_floor()
+		if seq < wf {
+			o.far_late_accepted++
+			mut found := -1
+			for i := 0; i < o.unseen_lo.len; i++ {
+				if o.unseen_lo[i] == seq {
+					found = i
+					break
+				}
+			}
+			assert found >= 0
+			for i := found; i + 1 < o.unseen_lo.len; i++ {
+				o.unseen_lo[i] = o.unseen_lo[i + 1]
+			}
+			unsafe {
+				o.unseen_lo.len = o.unseen_lo.len - 1
+			}
+		}
+	}
+	return .accepted
+}
+
+fn (o &RefSeqDedupOracle) confirmed_prefix() (u64, bool) {
+	if !o.has_seen {
+		return 0, false
+	}
+	if o.unseen_lo.len > 0 {
+		if o.unseen_lo[0] == o.horizon {
+			return 0, false
+		}
+		return o.unseen_lo[0] - 1, true
+	}
+	wf := o.cur_window_floor()
+	mut x := wf
+	for {
+		if x !in o.seen {
+			if x == o.horizon {
+				return 0, false
+			}
+			return x - 1, true
+		}
+		if x == o.hi {
+			return o.hi, true
+		}
+		x++
+	}
+	return o.hi, true
+}
+
+fn verify_seq_step(mut w SeqDedupWindow, mut oracle RefSeqDedupOracle, seq u64) ! {
+	pk := w.peek(seq)!
+	assert pk.outcome == oracle.peek(seq)
+	got := w.check(seq)!
+	exp := oracle.check(seq)
+	assert got.outcome == exp
+	assert got.highest_seq == oracle.hi
+	assert got.window_floor == oracle.cur_window_floor()
+	assert got.horizon_floor == oracle.horizon
+	st := w.stats()
+	assert st.active_exceptions == oracle.unseen_lo.len
+	assert st.accepted_count == oracle.accepted_count
+	assert st.duplicate_count == oracle.duplicate_count
+	assert st.too_old_count == oracle.too_old_count
+	assert st.far_late_accepted == oracle.far_late_accepted
+	assert st.exception_evictions == oracle.exception_evictions
+	ocp, ohas := oracle.confirmed_prefix()
+	assert st.has_confirmed_prefix == ohas
+	if ohas {
+		assert st.confirmed_prefix == ocp
+	}
+}
+
+// Section 8 Law 3: Sliding-Bitmap Sequence Deduplicator Differential Oracle Law.
+// 50,000+ steps of exact verdict, peek, horizon, exception-count, confirmed-prefix,
+// and all 5 cumulative statistics counters verified on EVERY step against an
+// independent unbounded map[u64]bool + horizon reference across in-order,
+// burst-reordered, duplicate, gap-jump, max_u64 boundary, and far-late exception sequences.
+fn test_law_seq_dedup_differential_oracle_50000_steps() ! {
+	win_bits := 256
+	max_exc := 32
+	mut w := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    win_bits
+		max_exceptions: max_exc
+	})!
+	defer {
+		w.destroy()
+	}
+	mut oracle := new_ref_seq_oracle(win_bits, max_exc, 0)
+	defer {
+		oracle.destroy()
+	}
+
+	mut rng := u64(0xcafebabe12345678)
+	mut cur := u64(0)
+	mut steps := 0
+
+	// Phase 1 (10,000 steps): in-order monotonic + random duplicates.
+	for _ in 0 .. 10_000 {
+		rng = rng * 6364136223846793005 + 1442695040888963407
+		seq := if (rng >> 40) % 5 == 0 && cur > 0 {
+			cur - 1 - ((rng >> 16) % if cur < 512 { cur } else { u64(512) })
+		} else {
+			s := cur
+			cur++
+			s
+		}
+		verify_seq_step(mut w, mut oracle, seq)!
+		steps++
+	}
+
+	// Phase 2 (12,000 steps): burst-reordered blocks of 64 + duplicates.
+	mut blk := []u64{len: 64, cap: 64}
+	defer {
+		unsafe { blk.free() }
+	}
+	for _ in 0 .. 150 {
+		for j := 0; j < 64; j++ {
+			blk[j] = cur + u64(j)
+		}
+		cur += 64
+		for j := 63; j > 0; j-- {
+			rng = rng * 6364136223846793005 + 1442695040888963407
+			k := int((rng >> 33) % u64(j + 1))
+			tmp := blk[j]
+			blk[j] = blk[k]
+			blk[k] = tmp
+		}
+		for j := 0; j < 64; j++ {
+			verify_seq_step(mut w, mut oracle, blk[j])!
+			steps++
+			if j % 4 == 0 {
+				verify_seq_step(mut w, mut oracle, blk[j / 2])!
+				steps++
+			}
+		}
+	}
+
+	// Phase 3 (12,000 steps): far-late exception arrivals, replays, and exception evictions.
+	mut holes_queue := []u64{cap: 256}
+	unsafe { holes_queue.flags.set(.noslices) }
+	defer {
+		unsafe { holes_queue.free() }
+	}
+	mut hq_head := 0
+	for _ in 0 .. 12_000 {
+		rng = rng * 6364136223846793005 + 1442695040888963407
+		r := (rng >> 40) % 100
+		mut seq := u64(0)
+		if r < 12 && hq_head < holes_queue.len && cur > holes_queue[hq_head] + u64(win_bits) + 8 {
+			seq = holes_queue[hq_head]
+			hq_head++
+		} else if r < 24 && (holes_queue.len - hq_head) < 48 {
+			if holes_queue.len == holes_queue.cap {
+				rem := holes_queue.len - hq_head
+				for k := 0; k < rem; k++ {
+					holes_queue[k] = holes_queue[hq_head + k]
+				}
+				unsafe {
+					holes_queue.len = rem
+				}
+				hq_head = 0
+			}
+			holes_queue << cur
+			cur++
+			seq = cur
+			cur++
+		} else if r < 34 && cur > 400 {
+			back := u64(win_bits) + ((rng >> 16) % 200)
+			seq = if cur > back { cur - back } else { u64(0) }
+		} else {
+			seq = cur
+			cur++
+		}
+		verify_seq_step(mut w, mut oracle, seq)!
+		steps++
+	}
+
+	// Phase 4 (8,000 steps): systematic gap jumps around W, W+E, W+E+1, and 50,000
+	// (all verified against the naive element-by-element oracle scan!).
+	jump_deltas := [u64(2), 63, 64, 65, 255, 256, 257, 287, 288, 289, 1024, 50_000]
+	defer {
+		unsafe { (&array(&jump_deltas)).free() }
+	}
+	for i := 0; i < 8_000; i++ {
+		rng = rng * 6364136223846793005 + 1442695040888963407
+		mut seq := u64(0)
+		if i % 80 == 0 {
+			d := jump_deltas[(i / 80) % jump_deltas.len]
+			cur += d
+			seq = cur
+		} else if i % 5 == 0 {
+			hf := oracle.horizon
+			wf := oracle.cur_window_floor()
+			pick := (rng >> 32) % 6
+			seq = match pick {
+				0 {
+					if hf > 0 { hf - 1 } else { u64(0) }
+				}
+				1 { hf }
+				2 {
+					if hf < wf { hf + 1 } else { wf }
+				}
+				3 {
+					if wf > 0 { wf - 1 } else { u64(0) }
+				}
+				4 { wf }
+				else { oracle.hi }
+			}
+		} else {
+			cur++
+			seq = cur
+		}
+		verify_seq_step(mut w, mut oracle, seq)!
+		steps++
+	}
+
+	// Phase 5 (8,000 steps): progressive near-max_u64 advancement from max_u64 - 4000
+	// all the way up through max_u64 - 1 -> max_u64 with local reorders, duplicates,
+	// and far-late holes (never jumping directly to max_u64 on step 1).
+	base_hi := max_u64 - 4_000
+	verify_seq_step(mut w, mut oracle, base_hi)!
+	steps++
+	mut hi_cur := base_hi
+	for i := 0; i < 7_999; i++ {
+		rng = rng * 6364136223846793005 + 1442695040888963407
+		r := (rng >> 40) % 100
+		mut seq := u64(0)
+		if hi_cur < max_u64 - 1 && r < 55 {
+			step_sz := ((rng >> 20) % 3) + 1
+			rem_to_penult := (max_u64 - 1) - hi_cur
+			hi_cur = if rem_to_penult >= step_sz { hi_cur + step_sz } else { max_u64 - 1 }
+			seq = hi_cur
+		} else if i == 7_900 {
+			// Exercise exact +1 fast path from max_u64 - 1 -> max_u64.
+			if hi_cur < max_u64 - 1 {
+				verify_seq_step(mut w, mut oracle, max_u64 - 1)!
+				hi_cur = max_u64 - 1
+				steps++
+			}
+			hi_cur = max_u64
+			seq = max_u64
+		} else {
+			back := (rng >> 16) % 350
+			seq = if hi_cur >= back { hi_cur - back } else { u64(0) }
+		}
+		verify_seq_step(mut w, mut oracle, seq)!
+		steps++
+	}
+	verify_seq_step(mut w, mut oracle, max_u64)!
+	verify_seq_step(mut w, mut oracle, max_u64)!
+	steps += 2
+	assert steps >= 50_000
+}
+
+fn test_law_seq_dedup_differential_oracle_zero_exc_and_age_decisive() ! {
+	// Deterministic eviction & age-cutoff counterexamples verified against oracle.
+	// (a) W=64, E=4, 0 -> 68: new_wf=5, gap_start=1, gap_len=4 == E => 0 evictions, hf=0.
+	{
+		mut w := new_seq_dedup_window(SeqDedupConfig{
+			window_bits:    64
+			max_exceptions: 4
+		})!
+		defer {
+			w.destroy()
+		}
+		mut o := new_ref_seq_oracle(64, 4, 0)
+		defer {
+			o.destroy()
+		}
+		verify_seq_step(mut w, mut o, 0)!
+		verify_seq_step(mut w, mut o, 68)!
+		assert w.stats().exception_evictions == 0 && w.stats().horizon_floor == 0
+	}
+	// (b) W=64, E=4, 0 -> 69: new_wf=6, gap_len=5 > E => 1 eviction, hf=2.
+	{
+		mut w := new_seq_dedup_window(SeqDedupConfig{
+			window_bits:    64
+			max_exceptions: 4
+		})!
+		defer {
+			w.destroy()
+		}
+		mut o := new_ref_seq_oracle(64, 4, 0)
+		defer {
+			o.destroy()
+		}
+		verify_seq_step(mut w, mut o, 0)!
+		verify_seq_step(mut w, mut o, 69)!
+		assert w.stats().exception_evictions == 1 && w.stats().horizon_floor == 2
+	}
+	// (c) W=64, E=4, max_late_span=2, 0 -> 69: new_wf=6, age_floor=4 > cap_cut=2 => 3 evictions, hf=4, 2 holes {4,5}.
+	{
+		mut w := new_seq_dedup_window(SeqDedupConfig{
+			window_bits:    64
+			max_exceptions: 4
+			max_late_span:  2
+		})!
+		defer {
+			w.destroy()
+		}
+		mut o := new_ref_seq_oracle(64, 4, 2)
+		defer {
+			o.destroy()
+		}
+		verify_seq_step(mut w, mut o, 0)!
+		verify_seq_step(mut w, mut o, 69)!
+		assert w.stats().exception_evictions == 3
+		assert w.stats().horizon_floor == 4
+		assert w.stats().active_exceptions == 2
+	}
+	// (d) W=64, E=0, 0 -> 69: new_wf=6 => 5 evictions, hf=6.
+	{
+		mut w := new_seq_dedup_window(SeqDedupConfig{
+			window_bits:    64
+			max_exceptions: 0
+		})!
+		defer {
+			w.destroy()
+		}
+		mut o := new_ref_seq_oracle(64, 0, 0)
+		defer {
+			o.destroy()
+		}
+		verify_seq_step(mut w, mut o, 0)!
+		verify_seq_step(mut w, mut o, 69)!
+		assert w.stats().exception_evictions == 5 && w.stats().horizon_floor == 6
+	}
+
+	// Regime A: W=64, E=0 (pure sliding bitmap without exception map), 10,000 steps.
+	mut w0 := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 0
+	})!
+	defer {
+		w0.destroy()
+	}
+	mut o0 := new_ref_seq_oracle(64, 0, 0)
+	defer {
+		o0.destroy()
+	}
+	mut rng := u64(0x13579bdf2468ace0)
+	mut cur := u64(0)
+	for _ in 0 .. 10_000 {
+		rng = rng * 6364136223846793005 + 1442695040888963407
+		r := (rng >> 40) % 100
+		mut seq := u64(0)
+		if r < 60 {
+			cur += ((rng >> 20) % 3) + 1
+			seq = cur
+		} else if r < 85 {
+			back := (rng >> 16) % 90
+			seq = if cur >= back { cur - back } else { u64(0) }
+		} else {
+			cur += 100
+			seq = cur
+		}
+		verify_seq_step(mut w0, mut o0, seq)!
+	}
+
+	// Regime B: Age-decisive regime (W=64, E=32, max_late_span=12 where span < E),
+	// 10,000 steps with sparse holes and mixed jumps so age_floor strictly beats capacity
+	// eviction hundreds of times across both departing bitmap bits and unseen gaps.
+	mut wa := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 32
+		max_late_span:  12
+	})!
+	defer {
+		wa.destroy()
+	}
+	mut oa := new_ref_seq_oracle(64, 32, 12)
+	defer {
+		oa.destroy()
+	}
+	cur = 0
+	for _ in 0 .. 10_000 {
+		rng = rng * 6364136223846793005 + 1442695040888963407
+		r := (rng >> 40) % 100
+		mut seq := u64(0)
+		if r < 70 {
+			// Mostly contiguous +1 with occasional 1-2 skipped sparse holes.
+			cur += if r < 58 { u64(1) } else { u64(2) }
+			seq = cur
+		} else if r < 92 {
+			back := (rng >> 16) % 96
+			seq = if cur >= back { cur - back } else { u64(0) }
+		} else {
+			// Gap jump triggering interaction between age_floor (12) and E (32).
+			cur += 20 + ((rng >> 24) % 90)
+			seq = cur
+		}
+		verify_seq_step(mut wa, mut oa, seq)!
+	}
+	assert oa.age_decisive_steps >= 500
+}

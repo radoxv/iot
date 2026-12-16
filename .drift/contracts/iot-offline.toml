@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "iot-offline"
-intent = "Verify iot.offline: storage.journal-backed Spool quota and explicit OverflowPolicy, bounded deduplication, CRC32C-verified atomic Checkpoint progression, attempt-generation-guarded DeliveryState ack vs retry vs inspectable dead_letter, SampleTime/Quality preservation, and file-backed crash recovery of inflight entries."
+intent = "Verify iot.offline: storage.journal-backed Spool quota and explicit OverflowPolicy, bounded deduplication, CRC32C-verified atomic Checkpoint progression, attempt-generation-guarded DeliveryState ack vs retry vs inspectable dead_letter, SampleTime/Quality preservation, file-backed crash recovery of inflight entries, and opt-in sliding-bitmap SeqDedupWindow with bounded far-late exceptions, monotonic epochs, and CRC32C snapshots."
 
 [use]
 profile = "iot-api@1"
@@ -108,6 +108,111 @@ when.operation = "offline_zero_config"
 then.ok = false
 then.error_code = "140701"
 then.category = "invalid_input"
+
+[cases.seq-dedup-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_invalid_config"
+then.ok = false
+then.error_code = "140701"
+then.category = "invalid_input"
+
+[cases.seq-dedup-in-order-reorder-and-duplicate-verdicts]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_window_verdicts"
+then.ok = true
+then.error_code = ""
+then.status = "duplicate"
+then.int_output = 65
+then.int_secondary = 64
+then.bool_output = true
+
+[cases.seq-dedup-far-late-exception-accepted-once-then-duplicate]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_far_late_exception"
+then.ok = true
+then.error_code = ""
+then.status = "accepted"
+then.int_output = 1
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.seq-dedup-exception-overflow-advances-horizon-too-old]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_exception_overflow_too_old"
+then.ok = true
+then.error_code = ""
+then.status = "too_old"
+then.int_output = 2
+then.int_secondary = 3
+then.bool_output = true
+
+[cases.seq-dedup-gap-jump-boundary-eq-vs-gt-exceptions]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_gap_boundary"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 12
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.seq-dedup-max-u64-boundary-and-huge-gap-jump]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_max_u64_boundary"
+then.ok = true
+then.error_code = ""
+then.status = "duplicate"
+then.int_output = 3
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.seq-dedup-future-epoch-rejected-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_future_epoch_rejected"
+then.ok = false
+then.error_code = "140715"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.seq-dedup-advance-epoch-rolls-over-and-rejects-stale]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_epoch_rollover"
+then.ok = true
+then.error_code = ""
+then.status = "too_old"
+then.int_output = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.seq-dedup-batch-undersized-dst-fails-atomically]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_batch_atomic_error"
+then.ok = false
+then.error_code = "140716"
+then.category = "invalid_input"
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.seq-dedup-snapshot-crash-recovery-and-corrupt-reject]
+at = ["unit"]
+writes = []
+when.operation = "seq_dedup_snapshot_recovery"
+then.ok = true
+then.error_code = ""
+then.int_output = 140711
+then.int_secondary = 220
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:6ea5446582bc"

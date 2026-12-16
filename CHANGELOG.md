@@ -4,6 +4,21 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- **`iot.offline` opt-in sliding-bitmap sequence deduplicator (`SeqDedupWindow`):**
+  add `SeqDedupWindow`, `SeqDedupConfig`, `SeqDedupOutcome` (`.unset`,
+  `.accepted`, `.duplicate`, `.too_old`), `SeqDedupResult`, `SeqDedupStats`,
+  `new_seq_dedup_window`, `decode_seq_dedup_window`, bounds constants
+  (`min_seq_dedup_window_bits = 64`, `max_seq_dedup_window_bits = 1_048_576`,
+  `max_seq_dedup_exceptions = 65_536`), and error codes `err_epoch_mismatch`
+  (`140715`) and `err_buffer_too_small` (`140716`), while preserving `Spool`'s
+  opaque string `dedup_key` path unchanged.
+  - Power-of-2 circular `u64` bitmap with 0 heap allocations on the `check` / `check_epoch` / `check_batch_into` / `peek` hot path, paired with a preallocated fixed-capacity open-addressed exception table (backward-shift deletion, O(1) oldest-hole eviction, zero tombstones) tracking unseen far-late arrivals in `[horizon_floor, window_floor)`.
+  - Fail-closed validation on zero/non-power-of-2 configs, uninitialized handles, undersized destination buffers (`err_buffer_too_small`, untouched `dst`), stale epochs (`.too_old`), future epochs (`err_epoch_mismatch`), and `max_u64` boundaries (explicit `advance_epoch` rollover).
+  - Versioned CRC32C-verified binary snapshot codec (`snapshot_encoded_len`, `encode_snapshot_into`, `decode_seq_dedup_window`) supporting crash recovery with lost trailing checkpoints via idempotent WAL replay.
+  - Add 70,000-step independent `map[u64]bool` + horizon differential oracle tests, concurrent ThreadSanitizer tests, and 10 new DRIFT contract cases in `iot-offline.toml`.
+
 ## 0.2.0
 
 - **`iot.gateway` adaptive age-and-size batching:** add `AdaptiveBatcher`,

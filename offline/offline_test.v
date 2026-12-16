@@ -3,6 +3,7 @@ module offline
 import base.clock
 import base.context as bctx
 import base.errors
+import codec
 import iot
 import observations.provenance
 import observations.quality
@@ -1713,4 +1714,997 @@ fn test_concurrent_offline_spool_file_backed_tsan() ! {
 	assert st.retry_count == 12
 	assert st.pending_count == 0
 	assert st.inflight_count == 0
+}
+
+fn test_seq_dedup_config_validation_helpers_and_uninitialized() ! {
+	assert sizeof(SeqHoleNode) == 16
+	// Verify portable ctz64 and popcnt64 across all bit positions.
+	for bit := u64(0); bit < 64; bit++ {
+		assert seq_ctz64(u64(1) << bit) == bit
+		if bit > 0 {
+			assert seq_ctz64((u64(1) << bit) | (u64(1) << 63)) == bit
+		}
+	}
+	assert seq_popcnt64(0) == 0
+	assert seq_popcnt64(1) == 1
+	assert seq_popcnt64(max_u64) == 64
+	assert seq_popcnt64(u64(0x5555555555555555)) == 32
+
+	// Zero config fails closed.
+	if _ := new_seq_dedup_window(SeqDedupConfig{}) {
+		assert false, 'zero SeqDedupConfig must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	bad_windows := [-64, 0, 1, 32, 63, 65, 96, 100, 127, 129, 2_097_152]
+	defer {
+		unsafe { (&array(&bad_windows)).free() }
+	}
+	for wb in bad_windows {
+		if _ := new_seq_dedup_window(SeqDedupConfig{
+			window_bits:    wb
+			max_exceptions: 16
+		}) {
+			assert false, 'invalid window_bits must fail'
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+	if _ := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: -1
+	}) {
+		assert false, 'negative max_exceptions must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: max_seq_dedup_exceptions + 1
+	}) {
+		assert false, 'oversized max_exceptions must fail'
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Uninitialized handle fails closed on every fallible method.
+	mut uninit := SeqDedupWindow{}
+	assert uninit.memory_footprint_bytes() == 0
+	assert uninit.stats().window_bits == 0
+	if _ := uninit.check(0) {
+		assert false, 'uninitialized check must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := uninit.check_epoch(0, 0) {
+		assert false, 'uninitialized check_epoch must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := uninit.peek(0) {
+		assert false, 'uninitialized peek must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := uninit.peek_epoch(0, 0) {
+		assert false, 'uninitialized peek_epoch must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := uninit.advance_epoch(1) {
+		assert false, 'uninitialized advance_epoch must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := uninit.snapshot_encoded_len() {
+		assert false, 'uninitialized snapshot_encoded_len must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	mut dummy_out := []SeqDedupOutcome{len: 2, cap: 2}
+	defer {
+		unsafe { dummy_out.free() }
+	}
+	mut dummy_seqs := [u64(1)]
+	defer {
+		unsafe { dummy_seqs.free() }
+	}
+	if _ := uninit.check_batch_into(dummy_seqs, mut dummy_out) {
+		assert false, 'uninitialized check_batch_into must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	mut dummy_buf := []u8{len: 128, cap: 128}
+	defer {
+		unsafe { dummy_buf.free() }
+	}
+	if _ := uninit.encode_snapshot_into(mut dummy_buf) {
+		assert false, 'uninitialized encode_snapshot_into must fail'
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	uninit.destroy()
+
+	// Memory footprint for 65,536 tracked sequence IDs (1 bit/ID bitmap + bounded exceptions).
+	mut w64k_0 := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    65_536
+		max_exceptions: 0
+	})!
+	assert w64k_0.memory_footprint_bytes() < 9_000
+	w64k_0.destroy()
+	w64k_0.destroy()
+
+	mut w64k_256 := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    65_536
+		max_exceptions: 256
+	})!
+	assert w64k_256.memory_footprint_bytes() < 16_000
+	w64k_256.destroy()
+	w64k_256.destroy()
+}
+
+fn test_seq_dedup_sliding_bitmap_exceptions_boundaries_and_batch() ! {
+	// 1. Sequence 0 accepted cleanly, far-late holes tracked & resolved, confirmed_prefix advances.
+	mut w := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+	})!
+	defer {
+		w.destroy()
+	}
+	assert !w.stats().has_seen
+	assert !w.stats().has_confirmed_prefix
+
+	p0 := w.peek(0)!
+	assert p0.outcome == .accepted
+	assert !w.stats().has_seen
+
+	r0 := w.check(0)!
+	assert r0.outcome == .accepted
+	assert r0.highest_seq == 0 && r0.window_floor == 0 && r0.horizon_floor == 0
+	assert w.check(0)!.outcome == .duplicate
+	st0 := w.stats()
+	assert st0.has_confirmed_prefix && st0.confirmed_prefix == 0
+
+	// Accept 1..=100 except 10, 20, 30.
+	for s := u64(1); s <= 100; s++ {
+		if s == 10 || s == 20 || s == 30 {
+			continue
+		}
+		res := w.check(s)!
+		assert res.outcome == .accepted
+	}
+	st1 := w.stats()
+	assert st1.highest_seq == 100
+	assert st1.window_floor == 37
+	assert st1.horizon_floor == 0
+	assert st1.active_exceptions == 3
+	assert st1.has_confirmed_prefix && st1.confirmed_prefix == 9
+
+	// peek(20) must NOT mutate state or counters.
+	pk20 := w.peek(20)!
+	assert pk20.outcome == .accepted
+	assert w.stats().active_exceptions == 3
+	assert w.stats().accepted_count == st1.accepted_count
+
+	// Far-late arrival 20 -> accepted, then duplicate; already-seen 15 -> duplicate.
+	assert w.check(20)!.outcome == .accepted
+	assert w.check(20)!.outcome == .duplicate
+	assert w.check(15)!.outcome == .duplicate
+	assert w.stats().far_late_accepted == 1
+	assert w.stats().active_exceptions == 2
+
+	// Resolving oldest hole 10 advances confirmed_prefix from 9 to 29.
+	assert w.check(10)!.outcome == .accepted
+	st2 := w.stats()
+	assert st2.active_exceptions == 1
+	assert st2.has_confirmed_prefix && st2.confirmed_prefix == 29
+
+	// Resolving final hole 30 advances confirmed_prefix to 100.
+	assert w.check(30)!.outcome == .accepted
+	st3 := w.stats()
+	assert st3.active_exceptions == 0
+	assert st3.has_confirmed_prefix && st3.confirmed_prefix == 100
+
+	// 2. Exact boundary gap_len == max_exceptions (must NOT evict or advance horizon_floor)
+	//    vs gap_len == max_exceptions + 1 (must advance horizon_floor to new_wf - E).
+	mut w_eq := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+	})!
+	defer {
+		w_eq.destroy()
+	}
+	for s := u64(0); s <= 10; s++ {
+		assert w_eq.check(s)!.outcome == .accepted
+	}
+	// Jump to 78 -> new_wf = 15, gap_start = 11, gap_len = 4 == E.
+	req := w_eq.check(78)!
+	assert req.outcome == .accepted
+	assert req.window_floor == 15
+	assert req.horizon_floor == 0
+	assert w_eq.stats().active_exceptions == 4
+	assert w_eq.check(5)!.outcome == .duplicate
+	assert w_eq.check(11)!.outcome == .accepted
+
+	mut w_gt := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+	})!
+	defer {
+		w_gt.destroy()
+	}
+	for s := u64(0); s <= 10; s++ {
+		assert w_gt.check(s)!.outcome == .accepted
+	}
+	// Jump to 79 -> new_wf = 16, gap_start = 11, gap_len = 5 > E (4).
+	rgt := w_gt.check(79)!
+	assert rgt.outcome == .accepted
+	assert rgt.window_floor == 16
+	assert rgt.horizon_floor == 12
+	assert w_gt.stats().active_exceptions == 4
+	assert w_gt.check(11)!.outcome == .too_old
+	assert w_gt.check(5)!.outcome == .too_old
+	assert w_gt.check(12)!.outcome == .accepted
+	assert w_gt.check(12)!.outcome == .duplicate
+
+	// 3. max_exceptions == 0 (pure bitmap with fail-closed unseen eviction).
+	mut w_zero := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 0
+	})!
+	defer {
+		w_zero.destroy()
+	}
+	for s := u64(0); s < 100; s++ {
+		if s == 10 {
+			continue
+		}
+		assert w_zero.check(s)!.outcome == .accepted
+	}
+	assert w_zero.stats().horizon_floor == 11
+	assert w_zero.check(10)!.outcome == .too_old
+	assert w_zero.check(5)!.outcome == .too_old
+	assert w_zero.check(11)!.outcome == .duplicate
+
+	// 4. max_late_span > 0 expires holes beyond window_floor - max_late_span.
+	mut w_age := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 16
+		max_late_span:  10
+	})!
+	defer {
+		w_age.destroy()
+	}
+	assert w_age.check(0)!.outcome == .accepted
+	for s := u64(2); s <= 75; s++ {
+		assert w_age.check(s)!.outcome == .accepted
+	}
+	// highest_seq=75 -> wf=12 -> age_floor=2 -> hole 1 expired!
+	assert w_age.stats().horizon_floor == 2
+	assert w_age.stats().active_exceptions == 0
+	assert w_age.check(1)!.outcome == .too_old
+	assert w_age.check(2)!.outcome == .duplicate
+
+	// 5. max_u64 boundary: huge jump 0 -> max_u64 and +1 advance max_u64-1 -> max_u64.
+	mut w_max := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+	})!
+	defer {
+		w_max.destroy()
+	}
+	assert w_max.check(0)!.outcome == .accepted
+	rm := w_max.check(max_u64)!
+	assert rm.outcome == .accepted
+	assert rm.highest_seq == max_u64
+	assert rm.window_floor == max_u64 - 63
+	assert rm.horizon_floor == max_u64 - 67
+	assert w_max.stats().active_exceptions == 4
+	assert w_max.check(max_u64)!.outcome == .duplicate
+	assert w_max.check(max_u64 - 68)!.outcome == .too_old
+	assert w_max.check(max_u64 - 67)!.outcome == .accepted
+	assert w_max.check(max_u64 - 67)!.outcome == .duplicate
+	assert w_max.check(max_u64 - 1)!.outcome == .accepted
+	assert w_max.check(max_u64 - 1)!.outcome == .duplicate
+
+	mut w_max1 := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+	})!
+	defer {
+		w_max1.destroy()
+	}
+	assert w_max1.check(max_u64 - 1)!.outcome == .accepted
+	assert w_max1.check(max_u64)!.outcome == .accepted
+	assert w_max1.stats().window_floor == max_u64 - 63
+	assert w_max1.check(max_u64)!.outcome == .duplicate
+
+	// 6. check_batch_into error atomicity and exact outcome parity.
+	mut w_bat := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+	})!
+	defer {
+		w_bat.destroy()
+	}
+	mut batch_seqs := [u64(0), 1, 1, 2]
+	defer {
+		unsafe { batch_seqs.free() }
+	}
+	mut small_dst := [SeqDedupOutcome.too_old, .too_old]
+	defer {
+		unsafe { small_dst.free() }
+	}
+	if _ := w_bat.check_batch_into(batch_seqs, mut small_dst) {
+		assert false, 'undersized dst must fail'
+	} else {
+		assert errors.code_of(err) == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	assert small_dst[0] == .too_old && small_dst[1] == .too_old
+	assert !w_bat.stats().has_seen
+
+	mut ok_dst := []SeqDedupOutcome{len: 4, cap: 4}
+	defer {
+		unsafe { ok_dst.free() }
+	}
+	n_out := w_bat.check_batch_into(batch_seqs, mut ok_dst)!
+	assert n_out == 4
+	assert ok_dst[0] == .accepted && ok_dst[1] == .accepted && ok_dst[2] == .duplicate
+		&& ok_dst[3] == .accepted
+	assert w_bat.check_batch_into([]u64{}, mut ok_dst)! == 0
+}
+
+fn test_seq_dedup_epochs_and_u64_rollover() ! {
+	mut w := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 4
+		initial_epoch:  1
+	})!
+	defer {
+		w.destroy()
+	}
+	assert w.check_epoch(1, max_u64)!.outcome == .accepted
+	assert w.check_epoch(1, max_u64)!.outcome == .duplicate
+
+	// Stale epoch fails closed with .too_old without mutating bitmap/highest_seq.
+	stale_pk := w.peek_epoch(0, 0)!
+	assert stale_pk.outcome == .too_old
+	assert w.stats().too_old_count == 0
+	stale_chk := w.check_epoch(0, 0)!
+	assert stale_chk.outcome == .too_old
+	assert w.stats().too_old_count == 1
+	assert w.stats().highest_seq == max_u64
+
+	// Future epoch fails closed with err_epoch_mismatch (never auto-advances!).
+	if _ := w.check_epoch(2, 0) {
+		assert false, 'future epoch must fail with err_epoch_mismatch'
+	} else {
+		assert errors.code_of(err) == err_epoch_mismatch
+		assert errors.category_of(err) == .conflict
+		errors.destroy_error(err)
+	}
+	if _ := w.peek_epoch(2, 0) {
+		assert false, 'future epoch peek must fail with err_epoch_mismatch'
+	} else {
+		assert errors.code_of(err) == err_epoch_mismatch
+		errors.destroy_error(err)
+	}
+
+	// Non-increasing advance_epoch fails closed without clearing state.
+	if _ := w.advance_epoch(1) {
+		assert false, 'same epoch advance must fail'
+	} else {
+		assert errors.code_of(err) == err_epoch_mismatch
+		errors.destroy_error(err)
+	}
+	if _ := w.advance_epoch(0) {
+		assert false, 'regressing epoch advance must fail'
+	} else {
+		assert errors.code_of(err) == err_epoch_mismatch
+		errors.destroy_error(err)
+	}
+	assert w.stats().has_seen && w.stats().highest_seq == max_u64
+
+	// Explicit epoch rollover resets sequence state for u64 wrap to 0 while
+	// preserving cumulative lifetime statistics counters.
+	st_before_adv := w.stats()
+	w.advance_epoch(2)!
+	st_after_adv := w.stats()
+	assert !st_after_adv.has_seen
+	assert st_after_adv.epoch == 2
+	assert st_after_adv.highest_seq == 0 && st_after_adv.horizon_floor == 0
+	assert st_after_adv.accepted_count == st_before_adv.accepted_count
+	assert st_after_adv.duplicate_count == st_before_adv.duplicate_count
+	assert st_after_adv.too_old_count == st_before_adv.too_old_count
+	assert w.check_epoch(2, 0)!.outcome == .accepted
+	assert w.check_epoch(1, max_u64)!.outcome == .too_old
+	assert w.stats().accepted_count == st_before_adv.accepted_count + 1
+	assert w.stats().too_old_count == st_before_adv.too_old_count + 1
+}
+
+fn test_seq_dedup_snapshot_codec_corruption_and_lost_checkpoint_recovery() ! {
+	// 1. Empty window snapshot round-trip.
+	mut w_empty := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 8
+		initial_epoch:  3
+	})!
+	defer {
+		w_empty.destroy()
+	}
+	el := w_empty.snapshot_encoded_len()!
+	mut ebuf := []u8{len: el, cap: el}
+	defer {
+		unsafe { ebuf.free() }
+	}
+	en := w_empty.encode_snapshot_into(mut ebuf)!
+	assert en == el
+	mut w_empty_dec := decode_seq_dedup_window(ebuf)!
+	defer {
+		w_empty_dec.destroy()
+	}
+	assert !w_empty_dec.stats().has_seen
+	assert w_empty_dec.stats().epoch == 3
+
+	// 2. Populated window with holes + error atomicity on undersized dst.
+	mut w_live := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 8
+		max_late_span:  200
+		initial_epoch:  5
+	})!
+	defer {
+		w_live.destroy()
+	}
+	for s := u64(0); s <= 200; s++ {
+		if s == 42 || s == 77 || s == 150 {
+			continue
+		}
+		assert w_live.check(s)!.outcome == .accepted
+	}
+	// Save checkpoint S1 at seq=200 (holes: 42, 77; 150 is still in bitmap [137, 200]).
+	s1_len := w_live.snapshot_encoded_len()!
+	mut short_buf := []u8{len: s1_len - 1, cap: s1_len - 1, init: u8(0xa5)}
+	defer {
+		unsafe { short_buf.free() }
+	}
+	if _ := w_live.encode_snapshot_into(mut short_buf) {
+		assert false, 'undersized snapshot buffer must fail'
+	} else {
+		assert errors.code_of(err) == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	for b in short_buf {
+		assert b == 0xa5
+	}
+
+	mut s1_buf := []u8{len: s1_len, cap: s1_len}
+	defer {
+		unsafe { s1_buf.free() }
+	}
+	assert w_live.encode_snapshot_into(mut s1_buf)! == s1_len
+
+	// 3. Corruption matrix: short, torn, trailing byte, bit flips across entire frame.
+	if mut bad := decode_seq_dedup_window([]u8{}) {
+		bad.destroy()
+		assert false, 'empty snapshot must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	cuts := [1, 12, 50, s1_len - 5, s1_len - 1]
+	defer {
+		unsafe { (&array(&cuts)).free() }
+	}
+	for cut in cuts {
+		if mut bad := decode_seq_dedup_window(s1_buf[..cut]) {
+			bad.destroy()
+			assert false, 'truncated snapshot must fail'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+	mut trailing := []u8{len: s1_len + 1, cap: s1_len + 1}
+	defer {
+		unsafe { trailing.free() }
+	}
+	unsafe { vmemcpy(trailing.data, s1_buf.data, s1_len) }
+	trailing[s1_len] = 0
+	if mut bad := decode_seq_dedup_window(trailing) {
+		bad.destroy()
+		assert false, 'snapshot with trailing byte must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	mut flipped := []u8{len: s1_len, cap: s1_len}
+	defer {
+		unsafe { flipped.free() }
+	}
+	flip_indices := [0, 4, 12, 16, 20, 40, s1_len - 8, s1_len - 1]
+	defer {
+		unsafe { (&array(&flip_indices)).free() }
+	}
+	for idx in flip_indices {
+		unsafe { vmemcpy(flipped.data, s1_buf.data, s1_len) }
+		flipped[idx] ^= 0x01
+		if mut bad := decode_seq_dedup_window(flipped) {
+			bad.destroy()
+			assert false, 'bit-flipped snapshot must fail CRC'
+		} else {
+			assert errors.code_of(err) == err_corrupt
+			errors.destroy_error(err)
+		}
+	}
+
+	// 3b. Crafted CRC-valid corrupt payloads (bad magic, version, flags, stray bits, unsorted holes).
+	orig_payload_len := s1_len - seq_dedup_snap_frame_overhead
+	mut crafted_pay := []u8{len: orig_payload_len, cap: orig_payload_len}
+	mut crafted_frame := []u8{len: s1_len, cap: s1_len}
+	defer {
+		unsafe {
+			crafted_pay.free()
+			crafted_frame.free()
+		}
+	}
+	snap_lim := offline_codec_limits(u64(s1_len) + 64)
+	// Case A: bad magic
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	crafted_pay[0] = `X`
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'bad magic must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case B: unsupported version
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	put_u16_le(mut crafted_pay, 4, u16(2))
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'bad version must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case C: non-zero reserved flag bits
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	crafted_pay[6] = u8(3)
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'reserved flag bits must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case D: horizon_floor > window_floor
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	put_u64_le(mut crafted_pay, 40, u64(200))
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'horizon_floor > window_floor must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case E: unsorted holes (swap the two holes 42 and 77)
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	put_u64_le(mut crafted_pay, seq_dedup_snap_header_len + 8, u64(77))
+	put_u64_le(mut crafted_pay, seq_dedup_snap_header_len + 16, u64(42))
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'unsorted holes must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case F: highest_seq bit cleared in bitmap
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	put_u64_le(mut crafted_pay, seq_dedup_snap_header_len, u64(0))
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'cleared highest_seq bit must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case G: has_seen == true with accepted_count == 0
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	put_u64_le(mut crafted_pay, 48, u64(0))
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'seen snapshot with accepted_count==0 must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case H: accepted_count strictly below represented membership (popcount(bitmap) + behind_seen)
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	put_u64_le(mut crafted_pay, 48, u64(50))
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'accepted_count below represented seen count must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case I: far_late_accepted > accepted_count
+	unsafe { vmemcpy(crafted_pay.data, &s1_buf[12], orig_payload_len) }
+	put_u64_le(mut crafted_pay, 72, u64(999))
+	_ = codec.encode_frame_into(mut crafted_frame, crafted_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(crafted_frame) {
+		bad.destroy()
+		assert false, 'far_late_accepted > accepted_count must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+	// Case J: max_exceptions == 0 with non-zero far_late_accepted
+	mut w_e0 := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    64
+		max_exceptions: 0
+	})!
+	defer {
+		w_e0.destroy()
+	}
+	_ = w_e0.check(0)!
+	e0_len := w_e0.snapshot_encoded_len()!
+	mut e0_buf := []u8{len: e0_len, cap: e0_len}
+	mut e0_pay := []u8{len: e0_len - seq_dedup_snap_frame_overhead, cap: e0_len - seq_dedup_snap_frame_overhead}
+	mut e0_bad := []u8{len: e0_len, cap: e0_len}
+	defer {
+		unsafe {
+			e0_buf.free()
+			e0_pay.free()
+			e0_bad.free()
+		}
+	}
+	_ = w_e0.encode_snapshot_into(mut e0_buf)!
+	unsafe { vmemcpy(e0_pay.data, &e0_buf[12], e0_pay.len) }
+	put_u64_le(mut e0_pay, 72, u64(1))
+	_ = codec.encode_frame_into(mut e0_bad, e0_pay, .crc32c, snap_lim)!
+	if mut bad := decode_seq_dedup_window(e0_bad) {
+		bad.destroy()
+		assert false, 'non-zero far_late_accepted with max_exceptions==0 must fail'
+	} else {
+		assert errors.code_of(err) == err_corrupt
+		errors.destroy_error(err)
+	}
+
+	// 4. Crash recovery with loss of the last checkpoint S2:
+	//    Live window processes WAL tail after S1, then S2 is lost on crash.
+	//    Replaying WAL tail onto decoded S1 (both exact tail and overlapping pre-S1 tail)
+	//    must reconstruct identical dedup state and verdicts.
+	tail := [u64(201), 202, 77, 205, 150, 210, 220]
+	overlap_tail := [u64(198), 199, 200, 201, 202, 77, 205, 150, 210, 220]
+	defer {
+		unsafe {
+			(&array(&tail)).free()
+			(&array(&overlap_tail)).free()
+		}
+	}
+	for s in tail {
+		assert w_live.check(s)!.outcome == .accepted
+	}
+	s2_len := w_live.snapshot_encoded_len()!
+	mut s2_live := []u8{len: s2_len, cap: s2_len}
+	defer {
+		unsafe { s2_live.free() }
+	}
+	_ = w_live.encode_snapshot_into(mut s2_live)!
+
+	mut w_rec_exact := decode_seq_dedup_window(s1_buf)!
+	defer {
+		w_rec_exact.destroy()
+	}
+	for s in tail {
+		assert w_rec_exact.check(s)!.outcome == .accepted
+	}
+	mut s2_exact := []u8{len: s2_len, cap: s2_len}
+	defer {
+		unsafe { s2_exact.free() }
+	}
+	assert w_rec_exact.encode_snapshot_into(mut s2_exact)! == s2_len
+	assert s2_exact == s2_live
+
+	mut w_rec_overlap := decode_seq_dedup_window(s1_buf)!
+	defer {
+		w_rec_overlap.destroy()
+	}
+	for i := 0; i < overlap_tail.len; i++ {
+		res := w_rec_overlap.check(overlap_tail[i])!
+		if i < 3 {
+			assert res.outcome == .duplicate
+		} else {
+			assert res.outcome == .accepted
+		}
+	}
+	// Verify every probe sequence yields identical verdict on live and recovered windows.
+	probes := [u64(0), 41, 42, 77, 150, 157, 203, 204, 210, 220, 221]
+	defer {
+		unsafe { (&array(&probes)).free() }
+	}
+	for ps in probes {
+		assert w_rec_overlap.peek(ps)!.outcome == w_live.peek(ps)!.outcome
+	}
+	st_live := w_live.stats()
+	st_ov := w_rec_overlap.stats()
+	assert st_ov.highest_seq == st_live.highest_seq
+	assert st_ov.window_floor == st_live.window_floor
+	assert st_ov.horizon_floor == st_live.horizon_floor
+	assert st_ov.active_exceptions == st_live.active_exceptions
+	assert st_ov.confirmed_prefix == st_live.confirmed_prefix
+	assert st_ov.has_confirmed_prefix == st_live.has_confirmed_prefix
+}
+
+struct SeqDedupProducerArgs {
+mut:
+	gate           &OfflineTsanGate
+	win            &SeqDedupWindow
+	use_batch      bool
+	seqs           []u64
+	accepted       int
+	duplicates     int
+	too_old        int
+	unexpected_err int
+}
+
+fn seq_dedup_producer_worker(args &SeqDedupProducerArgs) {
+	mut a := unsafe { args }
+	a.gate.mark_ready_and_wait()
+	if a.use_batch {
+		mut out := []SeqDedupOutcome{len: 32, cap: 32}
+		defer {
+			unsafe { out.free() }
+		}
+		for base := 0; base < a.seqs.len; base += 32 {
+			end := if a.seqs.len - base > 32 { base + 32 } else { a.seqs.len }
+			cnt := a.win.check_batch_into(a.seqs[base..end], mut out) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			for j := 0; j < cnt; j++ {
+				match out[j] {
+					.accepted { a.accepted++ }
+					.duplicate { a.duplicates++ }
+					.too_old { a.too_old++ }
+					.unset {
+						a.unexpected_err = err_corrupt
+						a.gate.mark_failed()
+						return
+					}
+				}
+			}
+		}
+	} else {
+		for i := 0; i < a.seqs.len; i++ {
+			res := a.win.check(a.seqs[i]) or {
+				a.unexpected_err = errors.code_of(err)
+				errors.destroy_error(err)
+				a.gate.mark_failed()
+				return
+			}
+			match res.outcome {
+				.accepted { a.accepted++ }
+				.duplicate { a.duplicates++ }
+				.too_old { a.too_old++ }
+				.unset {
+					a.unexpected_err = err_corrupt
+					a.gate.mark_failed()
+					return
+				}
+			}
+		}
+	}
+}
+
+struct SeqDedupObserverArgs {
+mut:
+	gate           &OfflineTsanGate
+	win            &SeqDedupWindow
+	obs_mtx        sync.Mutex
+	snapshots_ok   int
+	unexpected_err int
+}
+
+fn (mut a SeqDedupObserverArgs) record_snapshot_ok() {
+	a.obs_mtx.lock()
+	a.snapshots_ok++
+	a.obs_mtx.unlock()
+}
+
+fn (mut a SeqDedupObserverArgs) snapshot_count() int {
+	a.obs_mtx.lock()
+	n := a.snapshots_ok
+	a.obs_mtx.unlock()
+	return n
+}
+
+fn seq_dedup_observer_worker(args &SeqDedupObserverArgs) {
+	mut a := unsafe { args }
+	mut buf := []u8{len: 2048, cap: 2048}
+	defer {
+		unsafe { buf.free() }
+	}
+	a.gate.mark_ready_and_wait()
+	for {
+		_ = a.win.stats()
+		_ = a.win.memory_footprint_bytes()
+		_ = a.win.peek(128) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		if _ := a.win.peek_epoch(99, 1) {
+			a.unexpected_err = err_invalid_state
+			a.gate.mark_failed()
+			return
+		} else {
+			code := errors.code_of(err)
+			errors.destroy_error(err)
+			if code != err_epoch_mismatch {
+				a.unexpected_err = code
+				a.gate.mark_failed()
+				return
+			}
+		}
+		n := a.win.encode_snapshot_into(mut buf) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		mut dec := decode_seq_dedup_window(buf[..n]) or {
+			a.unexpected_err = errors.code_of(err)
+			errors.destroy_error(err)
+			a.gate.mark_failed()
+			return
+		}
+		dec.destroy()
+		a.record_snapshot_ok()
+		if a.gate.is_stopped() {
+			return
+		}
+		time.sleep(1 * time.millisecond)
+	}
+}
+
+fn test_concurrent_seq_dedup_window_tsan() ! {
+	// Window covers the entire concurrent range [0..511] so every unique ID
+	// in [0..511] must be accepted EXACTLY ONCE across two racing producers.
+	win_val := new_seq_dedup_window(SeqDedupConfig{
+		window_bits:    512
+		max_exceptions: 64
+	})!
+	mut win := &SeqDedupWindow{}
+	unsafe {
+		*win = win_val
+	}
+	defer {
+		win.destroy()
+		unsafe { free(win) }
+	}
+
+	mut s1 := []u64{len: 1024, cap: 1024}
+	mut s2 := []u64{len: 1024, cap: 1024}
+	defer {
+		unsafe {
+			s1.free()
+			s2.free()
+		}
+	}
+	for i := 0; i < 512; i++ {
+		s1[i] = u64(i)
+		s1[512 + i] = u64(511 - i)
+		s2[i] = u64((i * 17) & 511)
+		s2[512 + i] = u64(i)
+	}
+
+	mut gate := &OfflineTsanGate{}
+	gate.mtx.init()
+	defer {
+		gate.mtx.destroy()
+		unsafe { free(gate) }
+	}
+	mut p1 := &SeqDedupProducerArgs{
+		gate:      gate
+		win:       win
+		use_batch: false
+		seqs:      s1
+	}
+	mut p2 := &SeqDedupProducerArgs{
+		gate:      gate
+		win:       win
+		use_batch: true
+		seqs:      s2
+	}
+	mut obs := &SeqDedupObserverArgs{
+		gate: gate
+		win:  win
+	}
+	obs.obs_mtx.init()
+	defer {
+		obs.obs_mtx.destroy()
+		unsafe {
+			free(p1)
+			free(p2)
+			free(obs)
+		}
+	}
+
+	mut p1_joined := false
+	mut p2_joined := false
+	mut obs_joined := false
+	t1 := spawn seq_dedup_producer_worker(p1)
+	t2 := spawn seq_dedup_producer_worker(p2)
+	t3 := spawn seq_dedup_observer_worker(obs)
+	defer {
+		gate.signal_stop()
+		if !p1_joined {
+			t1.wait()
+		}
+		if !p2_joined {
+			t2.wait()
+		}
+		if !obs_joined {
+			t3.wait()
+		}
+	}
+
+	if !gate.wait_all_ready_and_go(3, 5 * time.second) {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'seq dedup tsan workers failed to become ready')
+	}
+	t1.wait()
+	p1_joined = true
+	t2.wait()
+	p2_joined = true
+	sw_obs := time.new_stopwatch()
+	for obs.snapshot_count() == 0 && !gate.is_failed() && sw_obs.elapsed() < 5 * time.second {
+		time.sleep(1 * time.millisecond)
+	}
+	gate.signal_stop()
+	t3.wait()
+	obs_joined = true
+
+	assert p1.unexpected_err == 0
+	assert p2.unexpected_err == 0
+	assert obs.unexpected_err == 0
+	assert obs.snapshot_count() > 0
+	// Exact conservation: every unique seq in [0..511] accepted exactly once across both workers!
+	assert p1.accepted + p2.accepted == 512
+	assert p1.duplicates + p2.duplicates == 1536
+	assert p1.too_old + p2.too_old == 0
+	st := win.stats()
+	assert st.accepted_count == 512
+	assert st.duplicate_count == 1536
+	assert st.too_old_count == 0
+	assert st.has_confirmed_prefix && st.confirmed_prefix == 511
 }

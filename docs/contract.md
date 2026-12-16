@@ -5,13 +5,13 @@
 for `radoxv/iot`. README and module specifications explain, never override,
 approved contracts.
 
-## Contract Coverage (11 Contracts / 122 Cases)
+## Contract Coverage (11 Contracts / 132 Cases)
 
 Each of the 11 modules owns a dedicated contract bound via `bind.code`, with
 explicit `scope.indirect` dependency lists (`"none"` for root `iot`, explicit
 file globs for Layer 1–3 consumers) and 10 high-signal positive, negative,
 boundary, law, security-boundary, and error-atomicity cases per contract (22
-cases in `iot-gateway.toml`, 122 cases total):
+cases in `iot-gateway.toml`, 20 cases in `iot-offline.toml`, 132 cases total):
 
 - `iot-device.toml` (`iot.v`)
 - `iot-registry.toml` (`registry/*.v`)
