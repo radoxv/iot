@@ -1,7 +1,7 @@
 Module {
 	name: 'iot'
 	description: 'Explicit-policy V IoT and fleet library: authenticated device identity/profile/status, tenant-isolated registry, zero-secret-leak provisioning, causal desired/reported digital twin, SUIT-aligned firmware lifecycle, rate-limited fleet rollouts, bounded edge gateway, crash-recoverable offline spool, privacy-aware health diagnostics, LwM2M management adapter, and robotics fleet operational interoperability'
-	version: '0.3.0'
+	version: '0.3.1'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/iot'
