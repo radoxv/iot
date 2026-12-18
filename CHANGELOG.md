@@ -153,3 +153,7 @@ All notable changes to `radoxv/iot` are documented in this file.
     Open-RMF-style `RobotRef`, `FleetView` with `FleetHealthReport` projection,
     `ServiceStatus`, and construction-bound external `SafetyAuthorityRef`
     single-use clearance gating on a trusted clock.
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect), v0.3.2 (observations).
