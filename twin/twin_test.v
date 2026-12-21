@@ -786,3 +786,17 @@ fn test_twin_concurrent_merge_and_resolve_vc_limit_atomicity() ! {
 	pv := got_p.value_clone()
 	assert pv.i64_value() or { 0 } == 10
 }
+
+fn test_default_initialized_twin_planes_destroy_idempotently() {
+	mut d := DesiredState{}
+	d.destroy()
+	d.destroy()
+
+	mut r := ReportedState{}
+	r.destroy()
+	r.destroy()
+
+	mut t := Twin{}
+	t.destroy()
+	t.destroy()
+}
