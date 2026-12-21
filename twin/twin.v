@@ -549,6 +549,7 @@ mut:
 	tombstones    map[string]clock.ReplicaId
 	branches      map[string][]CausalBranch
 	initialized   bool
+	destroyed     bool
 }
 
 // local_revision returns the current monotonic local revision of DesiredState.
@@ -558,7 +559,7 @@ pub fn (s &DesiredState) local_revision() u64 {
 
 // destroy releases owned Revision and property storage idempotently under -gc none.
 pub fn (mut s DesiredState) destroy() {
-	if !s.initialized {
+	if s.destroyed {
 		return
 	}
 	for _, mut p in s.props {
@@ -581,6 +582,7 @@ pub fn (mut s DesiredState) destroy() {
 	unsafe { s.branches.free() }
 	s.rev.destroy()
 	s.initialized = false
+	s.destroyed = true
 }
 
 // ReportedState holds the provenance-annotated observed property plane of a Twin.
@@ -590,6 +592,7 @@ mut:
 	rev         state.Revision
 	props       map[string]ReportedProperty
 	initialized bool
+	destroyed   bool
 }
 
 // local_revision returns the current monotonic local revision of ReportedState.
@@ -599,7 +602,7 @@ pub fn (s &ReportedState) local_revision() u64 {
 
 // destroy releases owned property storage idempotently under -gc none.
 pub fn (mut s ReportedState) destroy() {
-	if !s.initialized {
+	if s.destroyed {
 		return
 	}
 	for _, mut p in s.props {
@@ -607,6 +610,7 @@ pub fn (mut s ReportedState) destroy() {
 	}
 	unsafe { s.props.free() }
 	s.initialized = false
+	s.destroyed = true
 }
 
 // PropertyDelta is an opaque single-owner discrepancy between desired and reported planes.
@@ -816,6 +820,7 @@ mut:
 	reported    ReportedState
 	conflicts   map[string]PendingConflict
 	initialized bool
+	destroyed   bool
 }
 
 fn (t &Twin) validate_key(key string) ! {
@@ -1973,7 +1978,7 @@ pub fn (mut t Twin) resolve_conflict(key string, choose_remote bool) !u64 {
 
 // destroy releases owned DeviceId, DesiredState, ReportedState, and conflict state idempotently under -gc none.
 pub fn (mut t Twin) destroy() {
-	if !t.initialized {
+	if t.destroyed {
 		return
 	}
 	t.dev_id.destroy()
@@ -1984,4 +1989,5 @@ pub fn (mut t Twin) destroy() {
 	}
 	unsafe { t.conflicts.free() }
 	t.initialized = false
+	t.destroyed = true
 }
