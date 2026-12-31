@@ -1092,10 +1092,15 @@ pub fn (d &DeviceId) seal_persisted_into(key &primitives.Key, mut dst []u8) !int
 	mut pos := put_str_at(mut msg, prefix_len + 1, d.tenant_val)
 	pos = put_str_at(mut msg, pos, d.key_val)
 	put_str_at(mut msg, pos, d.issuer_val)
-	// HMAC validates the key and output size before writing the tag.
-	write_device_id_seal_mac(key, msg, true, mut dst[body_len..need])!
+	mut tag := [primitives.hmac_sha256_bytes]u8{}
+	mut tag_view := unsafe { (&u8(&tag[0])).vbytes(tag.len) }
+	unsafe { tag_view.flags.set(.nogrow | .nofree) }
+	write_device_id_seal_mac(key, msg, true, mut tag_view)!
 	for i := 0; i < body_len; i++ {
 		dst[i] = msg[prefix_len + i]
+	}
+	for i := 0; i < tag.len; i++ {
+		dst[body_len + i] = tag[i]
 	}
 	return need
 }

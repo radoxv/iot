@@ -883,6 +883,34 @@ fn test_persisted_seal_and_domain_separation() ! {
 	assert !dec_ext1.same_domain(dec_mono)
 }
 
+fn test_seal_persisted_into_preserves_caller_buffer_ownership() ! {
+	mut id := new_discovery_hint('tenant', 'sensor', 'gateway')!
+	defer {
+		id.destroy()
+	}
+	mut key := make_test_hmac_key()!
+	defer {
+		key.destroy()
+	}
+	mut dst := []u8{len: 64, cap: 64}
+	unsafe { dst.flags.set(.noslices) }
+	defer {
+		unsafe { dst.free() }
+	}
+	n := id.seal_persisted_into(&key, mut dst)!
+	original_data := dst.data
+	// A slice-marked buffer detaches on shrink even when no growth is needed.
+	dst.trim(n)
+	assert dst.data == original_data
+	dst.ensure_cap(dst.cap + 1)
+	mut restored, used := unseal_persisted_device_id(dst, &key)!
+	defer {
+		restored.destroy()
+	}
+	assert used == n
+	assert restored.equals(&id)
+}
+
 fn test_sample_time_high_bit_and_repersistence_roundtrip() ! {
 	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
 		5_000_000)!
