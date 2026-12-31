@@ -18,7 +18,7 @@ FMT_TARGETS := $(wildcard *.v) $(MODULE_DIRS) examples
 VMOD_ROOT := $(CURDIR)/.build/vmodules
 VMODULES_PATH := $(VMOD_ROOT):$(shell dirname '$(CURDIR)'):$(HOME)/.vmodules
 
-.PHONY: vmod-shim check check-ci check-imports check-docs ext-probe test fmt vet lsan tsan lint bridge-provenance drift-check drift-gate countergreen package clean
+.PHONY: vmod-shim check check-ci check-imports check-docs ext-probe restart-check test fmt vet lsan tsan lint bridge-provenance drift-check drift-gate countergreen package clean
 
 vmod-shim:
 	@mkdir -p '$(VMOD_ROOT)'
@@ -78,6 +78,9 @@ countergreen:
 	cd -- "$$(dirname -- "$$config")"; \
 	python3 -B "$$replay" $(COUNTERGREEN_ARGS) --config "$$config" \
 		--runner "$$CG_RUNNER_INPUT" --repo-root "$$repo"
+
+restart-check: vmod-shim
+	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/restart_check/driver.py
 
 check-docs: vmod-shim
 	V='$(V)' VMODULES='$(VMODULES_PATH)' python3 tools/check_docs.py --check-snippets
