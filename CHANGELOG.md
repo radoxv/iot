@@ -4,6 +4,8 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.2
+
 - Preserve caller buffer ownership when sealing device IDs so later growth does not leak under `-gc none`.
 - Reduce encoder and test fixture allocations, verify the zero-value twin teardown fix under `-gc none`, and update the vlint, DRIFT, and CI workflow baselines.
 
