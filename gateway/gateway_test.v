@@ -40,21 +40,20 @@ fn stub_adapter_normalize(self voidptr, raw &IngressEnvelope, max_payload_bytes 
 	return new_normalized_payload(topic, payload, raw.observed_at, q)
 }
 
+const test_identity_key_bytes = 'key-0123456789abcdef0123456789ab'.bytes()
+const test_identity_issuers = []string{len: 1, init: 'idp.acme.test'}
+const test_identity_algs = []identity.TokenAlg{len: 1, init: .hs256}
+
 fn make_test_identity_into(tenant_id string, device_key string, mut out_ident identity.Identity) ! {
 	mut mc := clock.new_manual_clock(clock.from_v_time(time.unix(1700000000), .manual)!,
 		1_000_000)!
 	clk := observe.manual_clock_ref(mc)!
-	mut key_bytes := [u8(`k`), `e`, `y`, `-`, `0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`,
-		`a`, `b`, `c`, `d`, `e`, `f`, `0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`, `a`, `b`]
-	defer {
-		unsafe { key_bytes.free() }
-	}
 	mut hmac_key := primitives.new_key(primitives.KeyConfig{
 		key_id:      'idp-k1'
 		algorithm:   .hmac_sha256
 		usage:       .hmac_auth
 		policy_mode: .standard_approved_only
-	}, key_bytes)!
+	}, test_identity_key_bytes)!
 	mut tok := identity.sign_hs256_token(identity.ClaimsInput{
 		key_id:   'idp-k1'
 		sub:      device_key
@@ -69,22 +68,10 @@ fn make_test_identity_into(tenant_id string, device_key string, mut out_ident id
 		has_iat:  true
 		iat_unix: 1700000000
 	}, &hmac_key, 2048)!
-	mut issuers := []string{cap: 1}
-	unsafe { issuers.flags.set(.noslices) }
-	issuers << 'idp.acme.test'.clone()
-	defer {
-		unsafe { issuers.free() }
-	}
-	mut algs := []identity.TokenAlg{cap: 1}
-	unsafe { algs.flags.set(.noslices) }
-	algs << identity.TokenAlg.hs256
-	defer {
-		unsafe { algs.free() }
-	}
 	mut verifier := identity.new_token_verifier(identity.VerifierConfig{
-		allowed_issuers:    issuers
+		allowed_issuers:    test_identity_issuers
 		expected_audience:  'iot.control'
-		allowed_algs:       algs
+		allowed_algs:       test_identity_algs
 		max_clock_skew_sec: 30
 		max_token_bytes:    2048
 		require_nonce:      true

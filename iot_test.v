@@ -823,7 +823,23 @@ fn test_persisted_seal_and_domain_separation() ! {
 	defer {
 		unsafe { buf.free() }
 	}
+	for i in 0 .. buf.len {
+		buf[i] = 0x5a
+	}
+	invalid_key := primitives.Key{}
+	if _ := did.seal_persisted_into(&invalid_key, mut buf) {
+		assert false, 'an uninitialized key must not seal a device id'
+	} else {
+		assert errors.code_of(err) == err_unauthenticated_identity
+		errors.destroy_error(err)
+	}
+	for b in buf {
+		assert b == 0x5a
+	}
 	n := did.seal_persisted_into(&k1, mut buf)!
+	for i in n .. buf.len {
+		assert buf[i] == 0x5a
+	}
 	mut restored, used := unseal_persisted_device_id(buf[..n], &k1)!
 	defer {
 		restored.destroy()

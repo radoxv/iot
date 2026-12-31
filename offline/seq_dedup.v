@@ -1021,6 +1021,7 @@ pub fn (mut w SeqDedupWindow) encode_snapshot_into(mut dst []u8) !int {
 	if dst.len < needed {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'snapshot destination buffer too small')
 	}
+	// vlint:allow(mem-into-direct-alloc): The frame codec requires a disjoint variable-length payload and rejects overlap; stage before touching dst.
 	mut payload := []u8{len: payload_len, cap: payload_len}
 	defer {
 		unsafe { payload.free() }
