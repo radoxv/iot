@@ -4,6 +4,8 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+- Require 60% line coverage per executable library source file in Linux CI.
+
 - **CI:** `make restart-check` verifies file-backed spool redelivery and durable acknowledgments across real process kills.
 
 ## 0.3.2
