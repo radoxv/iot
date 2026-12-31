@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/iot` are documented in this file.
 
+## [Unreleased]
+
+- Reduce encoder and test fixture allocations, verify the zero-value twin teardown fix under `-gc none`, and update the vlint, DRIFT, and CI workflow baselines.
+
 ## 0.3.1
 - **Defensive hardening across firmware, offline, provision, twin, iot, management, and registry:**
   - `iot.firmware`: pre-verify rollback ticket policy, source/in-session previous-slot binding, expiry, key ID, signature, and replay (running manager pre-check callbacks outside `st.mtx` and re-checking closed state) before invoking `BootloaderProviderRef.activate_fn`, mark `.recovery_required` on any post-activation `Updater.rollback` failure or concurrent close, record committed digest immediately on `Updater.install`/`Updater.rollback`, require a single journal-matching confirmed slot in `recover()`, distinguish forward completion (`.confirmed`) from trial/explicit rollback (`.rolled_back`), and clean up `bg_ctx` and owned config strings in `destroy()`.

@@ -1041,6 +1041,12 @@ pub fn decode_sample_time(src []u8) !(provenance.SampleTime, int) {
 
 const device_id_seal_tag = 'iot.device_id.seal.v1'
 
+fn write_device_id_seal_prefix(mut msg []u8) {
+	for i := 0; i < device_id_seal_tag.len; i++ {
+		msg[i] = device_id_seal_tag[i]
+	}
+}
+
 fn compute_device_id_seal_mac(key &primitives.Key, body []u8, for_signing bool, mut tag_dst []u8) ! {
 	total := device_id_seal_tag.len + body.len
 	mut msg := []u8{len: total, cap: total}
@@ -1048,13 +1054,15 @@ fn compute_device_id_seal_mac(key &primitives.Key, body []u8, for_signing bool, 
 	defer {
 		unsafe { msg.free() }
 	}
-	for i := 0; i < device_id_seal_tag.len; i++ {
-		msg[i] = device_id_seal_tag[i]
-	}
+	write_device_id_seal_prefix(mut msg)
 	for i := 0; i < body.len; i++ {
 		msg[device_id_seal_tag.len + i] = body[i]
 	}
-	_ = primitives.hmac_sha256_with_key_into(key, msg, for_signing, mut tag_dst) or {
+	write_device_id_seal_mac(key, msg, for_signing, mut tag_dst)!
+}
+
+fn write_device_id_seal_mac(key &primitives.Key, msg []u8, for_signing bool, mut dst []u8) ! {
+	_ = primitives.hmac_sha256_with_key_into(key, msg, for_signing, mut dst) or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_unauthenticated_identity, .conflict, 'invalid device id seal key')
 	}
@@ -1071,26 +1079,23 @@ pub fn (d &DeviceId) seal_persisted_into(key &primitives.Key, mut dst []u8) !int
 	if dst.len < need {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small')
 	}
-	mut body := []u8{len: body_len, cap: body_len}
-	unsafe { body.flags.set(.noslices) }
+	prefix_len := device_id_seal_tag.len
+	msg_len := prefix_len + body_len
+	// vlint:allow(mem-into-direct-alloc): HMAC requires one contiguous domain-prefixed variable-length body; stage it so rejected keys leave dst unchanged.
+	mut msg := []u8{len: msg_len, cap: msg_len}
+	unsafe { msg.flags.set(.noslices) }
 	defer {
-		unsafe { body.free() }
+		unsafe { msg.free() }
 	}
-	body[0] = u8(d.trust_val)
-	mut pos := put_str_at(mut body, 1, d.tenant_val)
-	pos = put_str_at(mut body, pos, d.key_val)
-	pos = put_str_at(mut body, pos, d.issuer_val)
-	mut tag := []u8{len: primitives.hmac_sha256_bytes, cap: primitives.hmac_sha256_bytes}
-	unsafe { tag.flags.set(.noslices) }
-	defer {
-		unsafe { tag.free() }
-	}
-	compute_device_id_seal_mac(key, body, true, mut tag)!
+	write_device_id_seal_prefix(mut msg)
+	msg[prefix_len] = u8(d.trust_val)
+	mut pos := put_str_at(mut msg, prefix_len + 1, d.tenant_val)
+	pos = put_str_at(mut msg, pos, d.key_val)
+	put_str_at(mut msg, pos, d.issuer_val)
+	// HMAC validates the key and output size before writing the tag.
+	write_device_id_seal_mac(key, msg, true, mut dst[body_len..need])!
 	for i := 0; i < body_len; i++ {
-		dst[i] = body[i]
-	}
-	for i := 0; i < primitives.hmac_sha256_bytes; i++ {
-		dst[body_len + i] = tag[i]
+		dst[i] = msg[prefix_len + i]
 	}
 	return need
 }

@@ -60,17 +60,17 @@ fn make_law_fw_key(seed_byte u8) []u8 {
 	return k
 }
 
+const law_fw_device_key_bytes = []u8{len: 32, init: 0x55 ^ u8(index)}
+const law_fw_issuers = []string{len: 1, init: 'idp.law.test'}
+const law_fw_algs = []identity.TokenAlg{len: 1, init: .hs256}
+
 fn make_law_fw_device_id_into(clk observe.ClockRef, mut out_id iot.DeviceId) ! {
-	mut key_bytes := make_law_fw_key(0x55)
-	defer {
-		unsafe { key_bytes.free() }
-	}
 	mut hmac_key := primitives.new_key(primitives.KeyConfig{
 		key_id:      'idp-law'
 		algorithm:   .hmac_sha256
 		usage:       .hmac_auth
 		policy_mode: .standard_approved_only
-	}, key_bytes)!
+	}, law_fw_device_key_bytes)!
 	mut tok := identity.sign_hs256_token(identity.ClaimsInput{
 		key_id:   'idp-law'
 		sub:      'dev-law-01'
@@ -85,22 +85,10 @@ fn make_law_fw_device_id_into(clk observe.ClockRef, mut out_id iot.DeviceId) ! {
 		has_iat:  true
 		iat_unix: 1700000000
 	}, &hmac_key, 2048)!
-	mut issuers := []string{cap: 1}
-	unsafe { issuers.flags.set(.noslices) }
-	issuers << 'idp.law.test'.clone()
-	defer {
-		unsafe { issuers.free() }
-	}
-	mut algs := []identity.TokenAlg{cap: 1}
-	unsafe { algs.flags.set(.noslices) }
-	algs << identity.TokenAlg.hs256
-	defer {
-		unsafe { algs.free() }
-	}
 	mut verifier := identity.new_token_verifier(identity.VerifierConfig{
-		allowed_issuers:    issuers
+		allowed_issuers:    law_fw_issuers
 		expected_audience:  'iot.control'
-		allowed_algs:       algs
+		allowed_algs:       law_fw_algs
 		max_clock_skew_sec: 30
 		max_token_bytes:    2048
 		require_nonce:      true
