@@ -4,6 +4,8 @@ All notable changes to `radoxv/iot` are documented in this file.
 
 ## [Unreleased]
 
+- **CI:** `make restart-check` verifies file-backed spool redelivery and durable acknowledgments across real process kills.
+
 ## 0.3.2
 
 - Preserve caller buffer ownership when sealing device IDs so later growth does not leak under `-gc none`.
